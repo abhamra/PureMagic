@@ -14,11 +14,13 @@
 #                   waiting on cultivated magic states, as puremagic's defaults have it;
 #                   "off" plans without (config suffix -nomagic)
 #        JOBS       parallel puremagic runs (default 4)
+#        PLAN_JOBS  parallel transpile runs (default JOBS)
 #        TIMEOUT    wall-clock limit per transpile or puremagic run (default none; e.g. 4h)
 #        MEM_KB     address-space limit per run, in KB (default none), so one oversized
 #                   schedule fails alone instead of exhausting the machine's memory
 #
-# A run that times out or fails leaves its lcycles and volume empty in the CSV.
+# A run that times out or fails leaves its lcycles and volume empty in the CSV. Rerunning
+# into the same OUT_DIR skips circuit and configuration pairs that already have every row.
 #
 # For each circuit and configuration it writes OUT_DIR/<stem>.<config>.trans, schedules it
 # once without T failures (-F) and once per seed with them, and appends one CSV row per
@@ -41,6 +43,7 @@ beams=${BEAMS:-"8 32"}
 window_ts=${WINDOW_TS:-200}
 magic=${MAGIC:-"on off"}
 jobs=${JOBS:-4}
+plan_jobs=${PLAN_JOBS:-$jobs}
 limit=${TIMEOUT:+timeout $TIMEOUT}
 mem_kb=${MEM_KB:-unlimited}
 mkdir -p "$out"
@@ -89,30 +92,46 @@ schedule() { # trans seed -> "lcycles,volume"
 export -f schedule
 export bin limit mem_kb
 
-for qasm in "$@"; do
+# Plans one circuit and configuration, unless the CSV has all its rows already, then
+# prints one schedule job per seed. Options come with spaces as '+'.
+prepare() { # qasm config options
+    local qasm=$1 config=$2 opts=${3//+/ } stem trans start planning stats done_rows
     stem=$(basename "$qasm" .cliffordt.qasm)
-    for config in "${!configs[@]}"; do
-        trans=$out/$stem.$config.trans
-        start=$(date +%s.%N)
-        # shellcheck disable=SC2086
-        if ! (ulimit -v "$mem_kb" && $limit "$bin/transpile" -i "$qasm" ${configs[$config]} \
-            -o "$trans") > "$trans.transpile.log" 2>&1; then
-            echo "transpile failed or timed out: $stem $config" >&2
-            rm -f "$trans"
-        fi
-        planning=$(echo "$(date +%s.%N) - $start" | bc)
-        stats=,
-        if [[ -s $trans ]]; then
-            stats=$( (ulimit -v "$mem_kb" && $limit "$bin/circuit_stats" -c "$trans" \
-                --failure-seeds 3) 2>&1 |
-                sed -nE 's/^Predicted depth: ([0-9]+) without failures, ([0-9.]+) with failures/\1,\2/p')
-            stats=${stats:-,}
-        fi
-        for seed in noF $seeds; do
-            echo "$trans $seed $stem $config $planning,$stats"
-        done
+    done_rows=$(grep -c "^$stem,$config," "$csv" || true)
+    ((done_rows >= n_runs)) && return 0
+    trans=$out/$stem.$config.trans
+    start=$(date +%s.%N)
+    # shellcheck disable=SC2086
+    if ! (ulimit -v "$mem_kb" && $limit "$bin/transpile" -i "$qasm" $opts -o "$trans") \
+        > "$trans.transpile.log" 2>&1; then
+        echo "transpile failed or timed out: $stem $config" >&2
+        rm -f "$trans"
+    fi
+    planning=$(echo "$(date +%s.%N) - $start" | bc)
+    stats=,
+    if [[ -s $trans ]]; then
+        stats=$( (ulimit -v "$mem_kb" && $limit "$bin/circuit_stats" -c "$trans" \
+            --failure-seeds 3) 2>&1 |
+            sed -nE 's/^Predicted depth: ([0-9]+) without failures, ([0-9.]+) with failures/\1,\2/p')
+        stats=${stats:-,}
+    fi
+    for seed in noF $seeds; do
+        echo "$trans $seed $stem $config $planning,$stats"
     done
-done | xargs -P "$jobs" -L 1 bash -c '
+}
+n_runs=$(( $(wc -w <<< "$seeds") + 1 ))
+export -f prepare
+export out csv seeds n_runs
+
+# Plans run PLAN_JOBS at a time and each schedules as soon as its plan is done, so a slow
+# plan holds up only its own schedules. A rerun skips configurations already complete.
+for qasm in "$@"; do
+    for config in "${!configs[@]}"; do
+        opts=${configs[$config]}
+        echo "$qasm $config ${opts// /+}"
+    done
+done | xargs -P "$plan_jobs" -L 1 bash -c 'prepare "$0" "$1" "$2"' |
+    xargs -P "$jobs" -L 1 bash -c '
     r=$(schedule "$0" "$1"); echo "$2,$3,$1,$4,$r"' >> "$csv"
 
 echo "wrote $csv"
