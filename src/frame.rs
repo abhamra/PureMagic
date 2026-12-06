@@ -83,6 +83,7 @@ pub(crate) enum Pass {
 }
 
 /// The owed corrections, in creation order, indexed by qubit.
+#[derive(Clone)]
 pub(crate) struct CorrectionFrame {
     slots: Vec<Option<Correction>>,
     free: Vec<usize>,
@@ -109,6 +110,7 @@ pub(crate) struct CorrectionFrame {
 /// A Clifford modulo Paulis, as the images of the generators under conjugation:
 /// row `q` is `W^dag X_q W` and row `n + q` is `W^dag Z_q W`, each a Pauli as bits,
 /// X part in the first `words` words and Z part in the next `words`.
+#[derive(Clone)]
 struct Tableau {
     n: usize,
     words: usize,
@@ -880,59 +882,106 @@ pub(crate) fn predicted_depth_with_failures<'a>(
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut frame = CorrectionFrame::new(n_qubits);
-    let mut depth = vec![0usize; n_qubits];
-    let place = |depth: &mut Vec<usize>, ops: &[Operator], cycles: usize| {
-        let start = ops.iter().map(|o| depth[o.qubit as usize]).max().unwrap_or(0);
-        for o in ops {
-            depth[o.qubit as usize] = start + cycles;
-        }
-    };
-    let emit = |frame: &mut CorrectionFrame, depth: &mut Vec<usize>, slot: usize| {
-        for (s, ops) in frame.emission_plan(slot) {
-            place(depth, &ops, 3);
-            frame.emitted_as(s, &ops);
-        }
-    };
+    let mut sim = FailureSim::new(n_qubits);
     for (kind, ops, max_weight) in ops {
+        // One draw per T gate, in order, and none for anything else.
+        let fails = kind == Kind::T && p_fail > 0.0 && rng.gen_bool(p_fail);
+        sim.step(kind, ops, max_weight, fails);
+    }
+    sim.max_depth()
+}
+
+/// [`predicted_depth_with_failures`] one operation at a time, with whether each T gate
+/// fails given by the caller, so a search can branch on cloned simulations that share
+/// their failure outcomes.
+#[derive(Clone)]
+pub(crate) struct FailureSim {
+    pub(crate) frame: CorrectionFrame,
+    pub(crate) depth: Vec<usize>,
+    /// Corrections emitted as gates.
+    pub(crate) n_emitted: usize,
+    /// Of those, the ones a CX forced out.
+    pub(crate) n_cx_emitted: usize,
+    /// T gates that failed.
+    pub(crate) n_failures: usize,
+}
+
+impl FailureSim {
+    pub(crate) fn new(n_qubits: usize) -> Self {
+        FailureSim {
+            frame: CorrectionFrame::new(n_qubits),
+            depth: vec![0; n_qubits],
+            n_emitted: 0,
+            n_cx_emitted: 0,
+            n_failures: 0,
+        }
+    }
+
+    pub(crate) fn max_depth(&self) -> usize {
+        self.depth.iter().copied().max().unwrap_or(0)
+    }
+
+    fn place(&mut self, ops: &[Operator], cycles: usize) {
+        let start = ops.iter().map(|o| self.depth[o.qubit as usize]).max().unwrap_or(0);
+        for o in ops {
+            self.depth[o.qubit as usize] = start + cycles;
+        }
+    }
+
+    /// Emits the correction in `slot`, and those its emission plan needs first.
+    fn emit(&mut self, slot: usize) {
+        for (s, ops) in self.frame.emission_plan(slot) {
+            self.place(&ops, 3);
+            self.frame.emitted_as(s, &ops);
+            self.n_emitted += 1;
+        }
+    }
+
+    /// One operation under weight limit `max_weight` (0: none). `fails` is whether it is
+    /// a T gate that fails; ignored for anything else.
+    pub(crate) fn step(&mut self, kind: Kind, ops: &[Operator], max_weight: usize, fails: bool) {
         match kind {
             Kind::T | Kind::M => {
                 let orig = sorted(ops);
                 let limit = if max_weight == 0 { 0 } else { max_weight.max(orig.len()) };
                 loop {
-                    match frame.pass_rotation(&orig, limit) {
+                    match self.frame.pass_rotation(&orig, limit) {
                         Pass::Run(q) => {
-                            place(&mut depth, &q, cost(kind));
-                            if kind == Kind::T && p_fail > 0.0 && rng.gen_bool(p_fail) {
-                                frame.add_failure(&q);
+                            self.place(&q, cost(kind));
+                            if kind == Kind::T && fails {
+                                self.frame.add_failure(&q);
+                                self.n_failures += 1;
                             }
                             break;
                         }
-                        Pass::Blocked(slot) => emit(&mut frame, &mut depth, slot),
+                        Pass::Blocked(slot) => self.emit(slot),
                     }
                 }
             }
             Kind::S | Kind::SX | Kind::CX => {
-                if kind != Kind::CX && !frame.clear_on(ops) {
-                    if let Some((slot, net)) = frame.merge_candidate(ops[0].qubit, ops[0].basis) {
-                        frame.emitted(slot);
+                if kind != Kind::CX && !self.frame.clear_on(ops) {
+                    if let Some((slot, net)) =
+                        self.frame.merge_candidate(ops[0].qubit, ops[0].basis)
+                    {
+                        self.frame.emitted(slot);
                         if net % 2 == 1 {
-                            place(&mut depth, ops, cost(kind));
+                            self.place(ops, cost(kind));
                         }
-                        continue;
+                        return;
                     }
                 }
                 if kind == Kind::CX {
-                    while let Some(slot) = frame.cx_blockers(ops) {
-                        emit(&mut frame, &mut depth, slot);
+                    while let Some(slot) = self.frame.cx_blockers(ops) {
+                        let before = self.n_emitted;
+                        self.emit(slot);
+                        self.n_cx_emitted += self.n_emitted - before;
                     }
                 }
-                frame.push_clifford(ops);
-                place(&mut depth, ops, cost(kind));
+                self.frame.push_clifford(ops);
+                self.place(ops, cost(kind));
             }
         }
     }
-    depth.into_iter().max().unwrap_or(0)
 }
 
 #[cfg(test)]

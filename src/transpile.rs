@@ -75,10 +75,14 @@ struct Args {
     #[arg(long = "candidates", default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..))]
     candidates: u64,
 
-    /// Score for picking among the final candidates: failure-aware predicted depth
-    /// (failures), or plain predicted depth (depth, for runs without T failures).
-    #[arg(long = "objective", value_enum, default_value_t = Objective::Failures)]
-    objective: Objective,
+    /// T-failure patterns the DP plans against: every candidate is scored on the same M
+    /// samples, each T gate failing with probability 1/2. 0 plans without failures.
+    #[arg(long = "fail_samples", default_value_t = 8)]
+    fail_samples: u64,
+
+    /// Seed for drawing the failure samples.
+    #[arg(long = "plan_seed", default_value_t = 29)]
+    plan_seed: u64,
 
     /// Seed for --selector random.
     #[arg(long = "seed", default_value_t = 29)]
@@ -89,12 +93,6 @@ struct Args {
 enum SelectorKind {
     Dp,
     Random,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
-enum Objective {
-    Depth,
-    Failures,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -918,6 +916,11 @@ fn make_z_pauli(n: usize, q: usize, negative: bool) -> PauliString {
 /// Predicted depth of a transpiled circuit: the layering `Circuit::compute_layers` will derive
 /// from it downstream, with each product charged its logical-cycle span.
 fn predicted_depth(items: &[TransItem], n_qubits: usize) -> usize {
+    layering(items, n_qubits).max_depth()
+}
+
+/// The layering behind [`predicted_depth`].
+fn layering(items: &[TransItem], n_qubits: usize) -> LayerModel {
     let mut layers = LayerModel::new(n_qubits);
     for item in items {
         let (qubits, cost) = match item {
@@ -929,7 +932,7 @@ fn predicted_depth(items: &[TransItem], n_qubits: usize) -> usize {
         };
         layers.place(&qubits, cost);
     }
-    layers.max_depth()
+    layers
 }
 
 /// Weight thresholds tried by [`transpile_best`]: 1, and 0 for no limit. With
@@ -949,6 +952,16 @@ const FAILURE_SEEDS: u64 = 3;
 fn frame_steps(
     items: &[TransItem], max_weight: i32,
 ) -> Vec<(frame::Kind, Vec<pauliproduct::Operator>, usize)> {
+    let mut limit = max_weight.max(0) as usize;
+    items.iter().filter_map(|item| frame_step(item, &mut limit)).collect()
+}
+
+/// One transpiled item as the correction frame sees it, with the weight limit it runs
+/// under. `limit` is the current limit; a [`TransItem::MaxWeight`] marker updates it and
+/// gives no step.
+fn frame_step(
+    item: &TransItem, limit: &mut usize,
+) -> Option<(frame::Kind, Vec<pauliproduct::Operator>, usize)> {
     use frame::Kind;
     use pauliproduct::Operator;
     let on = |ops: &[char]| -> Vec<Operator> {
@@ -958,27 +971,23 @@ fn frame_steps(
             .map(|(q, &c)| Operator { qubit: q as u16, basis: c })
             .collect()
     };
-    let mut limit = max_weight.max(0) as usize;
-    items
-        .iter()
-        .filter_map(|item| match item {
-            TransItem::Pauli(p) => {
-                Some((if p.label == "M" { Kind::M } else { Kind::T }, on(&p.ops), limit))
-            }
-            TransItem::Clifford(c) => {
-                let kind = match c.name.as_str() {
-                    "CX" => Kind::CX,
-                    "SX" | "SXdg" => Kind::SX,
-                    _ => Kind::S,
-                };
-                Some((kind, on(&c.ops), limit))
-            }
-            TransItem::MaxWeight(w) => {
-                limit = (*w).max(0) as usize;
-                None
-            }
-        })
-        .collect()
+    match item {
+        TransItem::Pauli(p) => {
+            Some((if p.label == "M" { Kind::M } else { Kind::T }, on(&p.ops), *limit))
+        }
+        TransItem::Clifford(c) => {
+            let kind = match c.name.as_str() {
+                "CX" => Kind::CX,
+                "SX" | "SXdg" => Kind::SX,
+                _ => Kind::S,
+            };
+            Some((kind, on(&c.ops), *limit))
+        }
+        TransItem::MaxWeight(w) => {
+            *limit = (*w).max(0) as usize;
+            None
+        }
+    }
 }
 
 /// Predicted depth with T-injection failures, averaged over [`FAILURE_SEEDS`]: the
@@ -1322,8 +1331,87 @@ struct DpConfig {
     /// Final paths re-ranked with the failure model.
     candidates: usize,
     defer_trailing: bool,
-    /// Pick by failure-aware predicted depth rather than plain predicted depth.
-    failure_aware: bool,
+    /// T-failure patterns planned against (0: plan without failures).
+    fail_samples: usize,
+    /// Seed for drawing them.
+    plan_seed: u64,
+}
+
+/// Probability that a T gate fails, as in the scheduler.
+const P_T_FAIL: f64 = 0.5;
+
+/// T-failure outcomes shared by every plan the DP compares: `fail[m][k]` is whether the
+/// k-th T gate fails in sample m. The transpiler emits exactly one T product per T gate,
+/// in order, so the k-th T product of any plan is the k-th T gate. Sample m draws as
+/// [`frame::predicted_depth_with_failures`] does with seed `seed + m`.
+struct FailureSamples {
+    fail: Vec<Vec<bool>>,
+}
+
+impl FailureSamples {
+    fn draw(n_samples: usize, n_ts: usize, seed: u64) -> Self {
+        use rand::{Rng, SeedableRng};
+        let fail = (0..n_samples as u64)
+            .map(|m| {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(seed.wrapping_add(m));
+                (0..n_ts).map(|_| rng.gen_bool(P_T_FAIL)).collect()
+            })
+            .collect();
+        FailureSamples { fail }
+    }
+
+    fn len(&self) -> usize {
+        self.fail.len()
+    }
+}
+
+/// A DP state: the transpiler's state, and per failure sample the correction frame and
+/// depths of what has been emitted so far, run through `frame.rs` exactly as the scheduler
+/// and [`failure_aware_depth`] run it.
+#[derive(Clone)]
+struct DpNode {
+    st: TranspileState,
+    sims: Vec<frame::FailureSim>,
+    /// T products emitted so far, indexing [`FailureSamples::fail`].
+    n_t: usize,
+    /// The weight limit the next frame step runs under, following the markers.
+    limit: usize,
+}
+
+impl DpNode {
+    fn new(st: TranspileState, n_samples: usize) -> Self {
+        let n = st.n_qubits;
+        DpNode { st, sims: vec![frame::FailureSim::new(n); n_samples], n_t: 0, limit: 0 }
+    }
+
+    /// Runs newly emitted items through every sample's frame.
+    fn absorb(&mut self, items: &[TransItem], samples: &FailureSamples) {
+        if self.sims.is_empty() {
+            return;
+        }
+        for item in items {
+            if let Some((kind, ops, lim)) = frame_step(item, &mut self.limit) {
+                let t = (kind == frame::Kind::T).then(|| {
+                    self.n_t += 1;
+                    self.n_t - 1
+                });
+                for (m, sim) in self.sims.iter_mut().enumerate() {
+                    sim.step(kind, &ops, lim, t.is_some_and(|k| samples.fail[m][k]));
+                }
+            }
+        }
+    }
+
+    /// Rank: total over samples of the predicted depth, then of qubit busy time. Without
+    /// samples, the failure-free layering's.
+    fn key(&self) -> (usize, usize) {
+        if self.sims.is_empty() {
+            return dp_key(&self.st);
+        }
+        self.sims
+            .iter()
+            .fold((0, 0), |(a, b), s| (a + s.max_depth(), b + s.depth.iter().sum::<usize>()))
+    }
 }
 
 /// One choice the DP made to reach a state: from state `parent` of the previous boundary,
@@ -1343,22 +1431,30 @@ fn dp_key(s: &TranspileState) -> (usize, usize) {
 /// `a` is at least as good as `b` from here on: the same Cliffords queued (so the same
 /// tableau and the same future output), the same last T weight (the measurement flush
 /// rule), and every qubit free no later.
-fn dp_dominates(a: &TranspileState, b: &TranspileState) -> bool {
-    a.last_weight == b.last_weight
-        && a.clifford_queue == b.clifford_queue
-        && a.layers.depth.iter().zip(&b.layers.depth).all(|(x, y)| x <= y)
+///
+/// With failure samples, only when no sample owes a correction in either state, since
+/// frames with owed corrections are almost never equal; the beam does the rest.
+fn dp_dominates(a: &DpNode, b: &DpNode) -> bool {
+    let no_worse = |x: &[usize], y: &[usize]| x.iter().zip(y).all(|(p, q)| p <= q);
+    a.st.last_weight == b.st.last_weight
+        && a.st.clifford_queue == b.st.clifford_queue
+        && if a.sims.is_empty() {
+            no_worse(&a.st.layers.depth, &b.st.layers.depth)
+        } else {
+            a.sims.iter().zip(&b.sims).all(|(x, y)| {
+                x.frame.open() == 0 && y.frame.open() == 0 && no_worse(&x.depth, &y.depth)
+            })
+        }
 }
 
 /// Drops dominated states and keeps the best `beam` clean and `beam` carrying states.
-fn dp_prune(
-    mut cands: Vec<(TranspileState, DpStep)>, beam: usize,
-) -> Vec<(TranspileState, DpStep)> {
+fn dp_prune(mut cands: Vec<(DpNode, DpStep)>, beam: usize) -> Vec<(DpNode, DpStep)> {
     // Stable: on a tie the earlier candidate (a carry, then weight 1) is kept.
-    cands.sort_by_key(|(s, _)| dp_key(s));
-    let mut kept: Vec<(TranspileState, DpStep)> = Vec::new();
+    cands.sort_by_cached_key(|(s, _)| s.key());
+    let mut kept: Vec<(DpNode, DpStep)> = Vec::new();
     let (mut n_clean, mut n_dirty) = (0, 0);
     for (s, step) in cands {
-        let n = if s.is_clean() { &mut n_clean } else { &mut n_dirty };
+        let n = if s.st.is_clean() { &mut n_clean } else { &mut n_dirty };
         if *n >= beam || kept.iter().any(|(k, _)| dp_dominates(k, &s)) {
             continue;
         }
@@ -1368,21 +1464,24 @@ fn dp_prune(
     kept
 }
 
-/// The best final paths of the DP over windows, best first, as plans with their predicted
-/// depth.
+/// The best final paths of the DP over windows, best first, as plans with their key
+/// ([`DpNode::key`]).
 ///
-/// At each window boundary it keeps a set of transpiler states, each with the choices that
-/// led to it. Every state is extended by the next window at each candidate weight, and
-/// then either carries its Clifford queue across the boundary or flushes it there. The
-/// layering of what each branch has emitted is its cost: max f, then sum f.
+/// At each window boundary it keeps a set of states, each with the choices that led to
+/// it. Every state is extended by the next window at each candidate weight, and then
+/// either carries its Clifford queue across the boundary or flushes it there. Each branch
+/// is scored on the same failure samples, so plans differ only by their choices.
 fn dp_search(
     n_qubits: usize, gates: &[QasmGate], windows: &[Range<usize>], cfg: &DpConfig,
-) -> Vec<(SegmentPlan, usize)> {
+    samples: &FailureSamples,
+) -> Vec<(SegmentPlan, (usize, usize))> {
     let tail = appended_measurements(gates, n_qubits);
     let mut root = TranspileState::new(n_qubits, cfg.defer_trailing);
     root.warn = false;
-    let mut current: Vec<(TranspileState, DpStep)> =
-        vec![(root, DpStep { parent: usize::MAX, w: 0, flush: false })];
+    let mut current: Vec<(DpNode, DpStep)> = vec![(
+        DpNode::new(root, samples.len()),
+        DpStep { parent: usize::MAX, w: 0, flush: false },
+    )];
     // steps[k][i]: how state i after window k was reached.
     let mut steps: Vec<Vec<DpStep>> = Vec::with_capacity(windows.len());
     let mut scratch = Vec::new();
@@ -1393,11 +1492,13 @@ fn dp_search(
         for (pi, (p, _)) in current.iter().enumerate() {
             for w in CANDIDATE_WEIGHTS {
                 let mut s = p.clone();
-                feed_window(&mut s, gates, r, w, is_last, &tail, &mut scratch);
+                feed_window(&mut s.st, gates, r, w, is_last, &tail, &mut scratch);
+                s.absorb(&scratch, samples);
                 scratch.clear();
-                if !is_last && !s.is_clean() {
+                if !is_last && !s.st.is_clean() {
                     let mut f = s.clone();
-                    f.flush(&mut scratch);
+                    f.st.flush(&mut scratch);
+                    f.absorb(&scratch, samples);
                     scratch.clear();
                     cands.push((s, DpStep { parent: pi, w, flush: false }));
                     cands.push((f, DpStep { parent: pi, w, flush: true }));
@@ -1430,49 +1531,64 @@ fn dp_search(
                 flush_after,
                 defer_trailing: cfg.defer_trailing,
             };
-            (plan, s.layers.max_depth())
+            (plan, s.key())
         })
         .collect()
 }
 
+/// Transpiles under `plan` and scores the result as the DP would: its items and the
+/// final [`DpNode`] (whose `key` the DP ranks by).
+fn score_plan(
+    n_qubits: usize, gates: &[QasmGate], plan: &SegmentPlan, samples: &FailureSamples,
+) -> (Vec<TransItem>, DpNode) {
+    let items = transpile_plan(n_qubits, gates, plan);
+    let mut st = TranspileState::new(n_qubits, plan.defer_trailing);
+    st.layers = layering(&items, n_qubits);
+    let mut node = DpNode::new(st, samples.len());
+    node.absorb(&items, samples);
+    (items, node)
+}
+
 /// Chooses per-segment weights with [`dp_search`] and transpiles with them. The global
-/// weights (every window at one weight, nothing forced) are always candidates too, so the
-/// result is never predicted deeper than the better of them. With `failure_aware`, the
-/// candidates are re-ranked by [`failure_aware_depth`]. Returns the items, the header
-/// weight and the chosen plan.
+/// weights (every window at one weight, nothing forced) are always candidates too, scored
+/// on the same failure samples, so the result is never predicted worse than either.
+/// Returns the items, the header weight and the chosen plan.
 fn transpile_dp(
     n_qubits: usize, gates: &[QasmGate], cfg: &DpConfig,
 ) -> (Vec<TransItem>, i32, SegmentPlan) {
+    let started = std::time::Instant::now();
     let windows = dp_windows(n_qubits, gates, cfg.window_ts, cfg.windows, cfg.defer_trailing);
     let n_ts = gates.iter().filter(|g| is_t(g)).count();
+    let samples = FailureSamples::draw(cfg.fail_samples, n_ts, cfg.plan_seed);
     println!(
-        "DP over {} windows ({:?}, ~{} T gates each, {} T gates), beam {}, defer_trailing {}",
+        "DP over {} windows ({:?}, ~{} T gates each, {} T gates), beam {}, defer_trailing {}, {} failure samples (seed {})",
         windows.len(),
         cfg.windows,
         cfg.window_ts,
         n_ts,
         cfg.beam,
-        cfg.defer_trailing
+        cfg.defer_trailing,
+        samples.len(),
+        cfg.plan_seed
     );
-    let found = dp_search(n_qubits, gates, &windows, cfg);
-    let mut cands: Vec<(String, SegmentPlan, Option<usize>)> = Vec::new();
-    for (i, (plan, depth)) in found.into_iter().enumerate() {
-        cands.push((format!("dp #{}", i + 1), plan, Some(depth)));
+    let found = dp_search(n_qubits, gates, &windows, cfg, &samples);
+    let mut cands: Vec<(String, SegmentPlan, Option<(usize, usize)>)> = Vec::new();
+    for (i, (plan, key)) in found.into_iter().enumerate() {
+        cands.push((format!("dp #{}", i + 1), plan, Some(key)));
     }
     for w in CANDIDATE_WEIGHTS {
         let plan = SegmentPlan::uniform(windows.clone(), w, cfg.defer_trailing);
         cands.push((format!("global w={}", w), plan, None));
     }
-    let mut best: Option<(f64, usize, usize)> = None; // (score, depth, index)
+    let m = samples.len().max(1) as f64;
+    let mut best: Option<((usize, usize), usize)> = None; // (key, index)
     let mut items_of: Vec<Option<Vec<TransItem>>> = vec![None; cands.len()];
-    for (i, (name, plan, dp_depth)) in cands.iter().enumerate() {
-        let items = transpile_plan(n_qubits, gates, plan);
-        let depth = predicted_depth(&items, n_qubits);
-        if let Some(d) = dp_depth {
-            assert_eq!(depth, *d, "{}: replayed depth differs from the DP's", name);
+    for (i, (name, plan, dp_key)) in cands.iter().enumerate() {
+        let (items, node) = score_plan(n_qubits, gates, plan, &samples);
+        let key = node.key();
+        if let Some(k) = dp_key {
+            assert_eq!(key.0, k.0, "{}: replayed score differs from the DP's", name);
         }
-        let header = first_weight(&items).unwrap_or(0);
-        let fad = if cfg.failure_aware { Some(failure_aware_depth(&items, n_qubits, header)) } else { None };
         let segs = plan.segments();
         let n_flush = segs.iter().filter(|s| s.2 == "flush").count();
         let n_w1: usize = segs
@@ -1480,22 +1596,34 @@ fn transpile_dp(
             .filter(|s| s.1 == 1)
             .map(|s| gates[s.0.clone()].iter().filter(|g| is_t(g)).count())
             .sum();
+        let failures = if node.sims.is_empty() {
+            String::new()
+        } else {
+            let mean = |f: &dyn Fn(&frame::FailureSim) -> usize| {
+                node.sims.iter().map(f).sum::<usize>() as f64 / m
+            };
+            format!(
+                " ({:.1} with failures; {:.0} corrections emitted, {:.0} by CX)",
+                key.0 as f64 / m,
+                mean(&|s| s.n_emitted),
+                mean(&|s| s.n_cx_emitted)
+            )
+        };
         println!(
             "  candidate {:<12} predicted depth {:>8}{}  {} segments, {} forced flushes, {:.0}% of T gates at weight 1",
             name,
-            depth,
-            fad.map_or(String::new(), |f| format!(" ({:.1} with failures)", f)),
+            predicted_depth(&items, n_qubits),
+            failures,
             segs.len(),
             n_flush,
             if n_ts > 0 { 100.0 * n_w1 as f64 / n_ts as f64 } else { 0.0 }
         );
-        let score = fad.unwrap_or(depth as f64);
-        if best.is_none_or(|(bs, bd, _)| (score, depth) < (bs, bd)) {
-            best = Some((score, depth, i));
+        if best.is_none_or(|(bk, _)| key < bk) {
+            best = Some((key, i));
         }
         items_of[i] = Some(items);
     }
-    let (_, _, bi) = best.expect("at least one candidate");
+    let (_, bi) = best.expect("at least one candidate");
     let (name, plan, _) = cands.swap_remove(bi);
     let items = items_of.swap_remove(bi).unwrap();
     println!("Selected {}", name);
@@ -1510,6 +1638,7 @@ fn transpile_dp(
     if segs.len() > 40 {
         println!("  ... {} more segments", segs.len() - 40);
     }
+    println!("Planning took {:.2} s", started.elapsed().as_secs_f64());
     let header = first_weight(&items).unwrap_or(0);
     (items, header, plan)
 }
@@ -1640,7 +1769,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             beam: args.beam as usize,
             candidates: args.candidates as usize,
             defer_trailing: args.defer_trailing,
-            failure_aware: args.objective == Objective::Failures,
+            fail_samples: args.fail_samples as usize,
+            plan_seed: args.plan_seed,
         };
         let (items, header, _) = transpile_dp(n_qubits, &gates, &cfg);
         (items, header)
@@ -2444,7 +2574,8 @@ mod tests {
             beam,
             candidates: 1,
             defer_trailing,
-            failure_aware: false,
+            fail_samples: 0,
+            plan_seed: 29,
         }
     }
 
@@ -2547,7 +2678,8 @@ mod tests {
                     .min()
                     .unwrap();
                 let (plan, depth) =
-                    dp_search(5, &gates, &windows, &dp_cfg(1 << 12, defer)).remove(0);
+                    dp_search(5, &gates, &windows, &dp_cfg(1 << 12, defer), &no_samples()).remove(0);
+                let depth = depth.0;
                 assert_eq!(depth, brute, "seed {} defer {}", seed, defer);
                 assert_eq!(predicted_depth(&transpile_plan(5, &gates, &plan), 5), depth);
             }
@@ -2624,5 +2756,88 @@ mod tests {
             plan.segments(),
             vec![(0..4, 0, "carry"), (4..6, 1, "flush"), (6..8, 1, "end")]
         );
+    }
+
+    fn no_samples() -> FailureSamples {
+        FailureSamples { fail: Vec::new() }
+    }
+
+    #[test]
+    fn samples_that_never_fail_reproduce_the_failure_free_dp() {
+        // With every T gate succeeding, each sample's frame stays empty and its depths are
+        // the failure-free layering, so the DP keeps the same states and picks the same plan.
+        for seed in 0..6 {
+            let gates = random_circuit(5, 220, seed);
+            let n_ts = gates.iter().filter(|g| is_t(g)).count();
+            let windows = segments_by_t_count(&gates, 3);
+            for defer in [false, true] {
+                for beam in [1, 3, 8] {
+                    let cfg = dp_cfg(beam, defer);
+                    let plain = dp_search(5, &gates, &windows, &cfg, &no_samples());
+                    let never = FailureSamples { fail: vec![vec![false; n_ts]; 3] };
+                    let with = dp_search(5, &gates, &windows, &cfg, &never);
+                    assert_eq!(plain[0].0, with[0].0, "seed {} defer {} beam {}", seed, defer, beam);
+                    assert_eq!(3 * plain[0].1.0, with[0].1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_dp_scores_plans_as_failure_aware_depth_does() {
+        // Sample m is predicted_depth_with_failures with seed plan_seed + m, markers and all.
+        let gates = random_circuit(6, 300, 5);
+        let n_ts = gates.iter().filter(|g| is_t(g)).count();
+        let segs = segments_by_t_count(&gates, 4);
+        let plan = SegmentPlan {
+            windows: segs.clone(),
+            weights: (0..segs.len()).map(|k| [0, 1][k % 2]).collect(),
+            flush_after: (0..segs.len()).map(|k| k % 3 == 1 && k + 1 < segs.len()).collect(),
+            defer_trailing: false,
+        };
+        let samples = FailureSamples::draw(4, n_ts, 17);
+        let (items, node) = score_plan(6, &gates, &plan, &samples);
+        let steps = frame_steps(&items, first_weight(&items).unwrap());
+        for (m, sim) in node.sims.iter().enumerate() {
+            let reference = frame::predicted_depth_with_failures(
+                steps.iter().map(|(k, o, l)| (*k, &o[..], *l)),
+                6,
+                P_T_FAIL,
+                17 + m as u64,
+            );
+            assert_eq!(sim.max_depth(), reference, "sample {}", m);
+        }
+    }
+
+    #[test]
+    fn planning_is_deterministic_for_a_seed() {
+        let gates = random_circuit(6, 400, 3);
+        let cfg = DpConfig { window_ts: 4, fail_samples: 4, ..dp_cfg(6, false) };
+        let a = transpile_dp(6, &gates, &cfg).2;
+        let b = transpile_dp(6, &gates, &cfg).2;
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn the_failure_aware_dp_is_never_worse_than_a_global_weight_on_its_samples() {
+        for seed in 0..5 {
+            let gates = random_circuit(6, 300, seed);
+            let n_ts = gates.iter().filter(|g| is_t(g)).count();
+            for defer in [false, true] {
+                let cfg = DpConfig {
+                    window_ts: 4,
+                    windows: WindowMode::Adaptive,
+                    fail_samples: 4,
+                    ..dp_cfg(4, defer)
+                };
+                let samples = FailureSamples::draw(4, n_ts, cfg.plan_seed);
+                let (_, _, plan) = transpile_dp(6, &gates, &cfg);
+                let chosen = score_plan(6, &gates, &plan, &samples).1.key();
+                for w in CANDIDATE_WEIGHTS {
+                    let global = SegmentPlan::uniform(plan.windows.clone(), w, defer);
+                    assert!(chosen <= score_plan(6, &gates, &global, &samples).1.key());
+                }
+            }
+        }
     }
 }
