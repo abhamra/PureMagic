@@ -24,7 +24,9 @@ pub(crate) struct Circuit {
     layers: RefCell<Option<Vec<Vec<usize>>>>,
     pub(crate) circuit_fname: String,
     pub(crate) n_qubits: usize,
-    /// The weight limit from a `# max-weight N` header line, if the file has one.
+    /// The weight limit from the first `# max-weight N` directive, if the file has one.
+    /// A file may carry more directives further down, each applying to the products
+    /// after it (see [`PauliProduct::max_weight`]).
     pub(crate) max_weight: Option<usize>,
 }
 
@@ -63,6 +65,7 @@ impl Circuit {
         let f = File::open(&self.circuit_fname)?;
         let reader = BufReader::new(f);
         let mut product_id: i32 = 0;
+        let mut current_weight: Option<usize> = None;
         for line in reader.lines() {
             let product_string = line?.trim().to_string();
             if product_string.is_empty() {
@@ -70,7 +73,10 @@ impl Circuit {
             }
             if let Some(rest) = product_string.strip_prefix('#') {
                 if let Some(w) = rest.trim().strip_prefix("max-weight") {
-                    self.max_weight = w.trim().parse().ok();
+                    current_weight = w.trim().parse().ok();
+                    if self.max_weight.is_none() {
+                        self.max_weight = current_weight;
+                    }
                 }
                 continue;
             }
@@ -81,10 +87,17 @@ impl Circuit {
             if product.gate_type.is_x() || product.gate_type.is_z() {
                 continue;
             }
+            product.max_weight = current_weight;
             self.pps.push(product);
             product_id += 1;
         }
         self.n_qubits = self.pps.iter().map(|pp| pp.max_qubit as usize).max().unwrap_or(0) + 1;
+        // Products before any directive take N from a `.transN` file name, if there is one.
+        if let Some(w) = self.file_name_max_weight() {
+            for pp in self.pps.iter_mut().filter(|pp| pp.max_weight.is_none()) {
+                pp.max_weight = Some(w);
+            }
+        }
 
         println!("Loaded circuit with {} products and {} qubits", self.pps.len(), self.n_qubits);
 
@@ -95,6 +108,9 @@ impl Circuit {
     /// The weight limit the circuit was transpiled with (0: none), and where it
     /// came from: `arg` if given, else the `# max-weight N` header, else N in a
     /// `.transN` file name, else none.
+    ///
+    /// A circuit transpiled with per-segment weights carries several directives; this
+    /// gives the first. Use [`Circuit::product_max_weight`] for a product's own limit.
     pub(crate) fn resolve_max_weight(&self, arg: Option<usize>) -> (usize, &'static str) {
         if let Some(w) = arg {
             return (w, "--max-weight");
@@ -102,11 +118,34 @@ impl Circuit {
         if let Some(w) = self.max_weight {
             return (w, "circuit header");
         }
-        let ext = std::path::Path::new(&self.circuit_fname).extension().and_then(|e| e.to_str());
-        match ext.and_then(|e| e.strip_prefix("trans")?.parse().ok()) {
+        match self.file_name_max_weight() {
             Some(w) => (w, "file name"),
             None => (0, "default"),
         }
+    }
+
+    /// N in a `.transN` file name, if the circuit's file has one.
+    fn file_name_max_weight(&self) -> Option<usize> {
+        let ext = std::path::Path::new(&self.circuit_fname).extension().and_then(|e| e.to_str());
+        ext.and_then(|e| e.strip_prefix("trans")?.parse().ok())
+    }
+
+    /// The weight limit for product `pp_id` (0: none): `arg` if given, else the last
+    /// `# max-weight N` directive before it, else N in a `.transN` file name (filled in
+    /// by `load_circuit`), else none.
+    #[inline]
+    pub(crate) fn product_max_weight(&self, pp_id: i32, arg: Option<usize>) -> usize {
+        arg.or(self.pps[pp_id as usize].max_weight).unwrap_or(0)
+    }
+
+    /// The distinct weight limits the products run under, smallest first, as
+    /// [`Circuit::product_max_weight`] gives them.
+    pub(crate) fn max_weights(&self, arg: Option<usize>) -> Vec<usize> {
+        let mut ws: Vec<usize> =
+            (0..self.pps.len()).map(|i| self.product_max_weight(i as i32, arg)).collect();
+        ws.sort_unstable();
+        ws.dedup();
+        ws
     }
 
     pub(crate) fn gen_deps(&mut self) {
@@ -470,6 +509,7 @@ impl Circuit {
                                 parents: vec![],
                                 children: vec![],
                                 max_qubit: op.qubit,
+                                max_weight: pp.max_weight,
                             };
                             expanded.push(corr);
                         }
@@ -496,6 +536,7 @@ impl Circuit {
                                 parents: vec![],
                                 children: vec![],
                                 max_qubit: op.qubit,
+                                max_weight: pp.max_weight,
                             };
                             expanded.push(corr);
                         }
@@ -835,6 +876,50 @@ mod tests {
             writeln!(f, "{}", line).unwrap();
         }
         f
+    }
+
+    #[test]
+    fn directives_set_the_limit_of_the_products_after_them() {
+        let f = make_circuit_file(&[
+            "# max-weight 1",
+            "+_X_<T>",
+            "+Z__<T>",
+            "# max-weight 0",
+            "+XZX<T>",
+            "+_X_<X>",
+            "+__Z<T>",
+            "# max-weight 1",
+            "+_Z_<M>",
+        ]);
+        let mut c = Circuit::new(&f.path().to_string_lossy().to_string());
+        c.load_circuit().unwrap();
+        let limits: Vec<usize> =
+            (0..c.n_products() as i32).map(|i| c.product_max_weight(i, None)).collect();
+        assert_eq!(limits, vec![1, 1, 0, 0, 1]);
+        assert_eq!(c.max_weights(None), vec![0, 1]);
+        // The header still reads as the circuit's first limit.
+        assert_eq!(c.resolve_max_weight(None), (1, "circuit header"));
+        // An override applies to every product.
+        assert!((0..5).all(|i| c.product_max_weight(i, Some(3)) == 3));
+        assert_eq!(c.max_weights(Some(3)), vec![3]);
+    }
+
+    #[test]
+    fn a_header_alone_sets_every_products_limit() {
+        let f = make_circuit_file(&["# max-weight 2", "+_X_<T>", "+XZ_<T>"]);
+        let mut c = Circuit::new(&f.path().to_string_lossy().to_string());
+        c.load_circuit().unwrap();
+        assert_eq!(c.max_weights(None), vec![2]);
+    }
+
+    #[test]
+    fn products_without_a_directive_take_the_file_name_limit() {
+        let mut f = tempfile::Builder::new().suffix(".trans1").tempfile().unwrap();
+        writeln!(f, "+_X_<T>").unwrap();
+        let mut c = Circuit::new(&f.path().to_string_lossy().to_string());
+        c.load_circuit().unwrap();
+        assert_eq!(c.product_max_weight(0, None), 1);
+        assert_eq!(c.resolve_max_weight(None), (1, "file name"));
     }
 
     #[test]

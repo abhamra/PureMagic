@@ -353,7 +353,7 @@ class Frame:
 
 
 def replay_frame(runs, start, circuit, n_circ, corr, corr_seq, fails, node_qubit, err,
-                 max_weight):
+                 max_weight, product_weight):
     n = 1 + max([q for _, ops in circuit for q, _ in ops]
                 + [q for ops in corr.values() for q, _ in ops] + [0])
     frame = Frame(n)
@@ -380,6 +380,8 @@ def replay_frame(runs, start, circuit, n_circ, corr, corr_seq, fails, node_qubit
                         f"{seq} {frame.owed[hit][0]} past the newer ones, "
                         f"{frame.conjugate_past_newer(hit)}")
                     continue
+                # max_weight is the loosest limit any product runs under, which bounds
+                # the correction whichever product's limit made it be emitted.
                 cap = max(max_weight, len(frame.owed[hit][0])) if max_weight else None
                 if cap is not None and len(ops) > cap:
                     err("frame", f"cycle {lc}: correction {pid} {ops} is wider than {cap}")
@@ -389,11 +391,12 @@ def replay_frame(runs, start, circuit, n_circ, corr, corr_seq, fails, node_qubit
             if gate in ("T", "M"):
                 # a product may run as wide as written: the transpiler's limit
                 # does not bound measurements
-                want = frame.rotation(sorted(ops), max_weight and max(max_weight, len(ops)))
+                w = product_weight.get(pid, max_weight)
+                want = frame.rotation(sorted(ops), w and max(w, len(ops)))
                 ran = executed_ops(runs[pid][0][4], node_qubit)
                 if want is None:
                     err("frame", f"cycle {lc}: {gate} {pid} ran while the owed corrections "
-                        f"would take it past weight {max_weight}")
+                        f"would take it past weight {w}")
                 elif ran != sorted(want):
                     err("frame", f"cycle {lc}: {gate} {pid} ran about {ran}, frame says {want}")
             elif gate in S_AXIS:
@@ -435,6 +438,7 @@ def main():
     fails = defaultdict(list)  # lcycle -> [(T product, operators it ran about)]
     circuit_path = n_circ = None
     max_weight = 0
+    product_weight = {}  # circuit product -> its own weight limit, where they differ
     for line in open(args.trace):
         f = line.split()
         if not f:
@@ -445,6 +449,8 @@ def main():
             n_circ = int(f[1])
         elif f[0] == "max-weight":
             max_weight = int(f[1])
+        elif f[0] == "pw":
+            product_weight[int(f[1])] = int(f[2])
         elif f[0] == "node":
             i = int(f[1])
             ntype[i], label[i] = f[2], f[3]
@@ -534,10 +540,11 @@ def main():
             # qubits, checked in 9: here only that its edges name one Pauli
             # per qubit, within the weight limit.
             ops = executed_ops(rs[0][4], node_qubit)
-            limit = max_weight and max(max_weight, len(circuit[pid][1]))
+            w = product_weight.get(pid, max_weight)
+            limit = w and max(w, len(circuit[pid][1]))
             if ops is None or (limit and len(ops) > limit):
                 err("terminals", f"product {pid}: terminals off the layout or past "
-                    f"weight {max_weight}")
+                    f"weight {w}")
                 ops = circuit[pid][1]
         allowed = [{b} for _, b in ops]
         for lc, g, magic, length, terms, nodes in rs:
@@ -646,7 +653,7 @@ def main():
 
     # 9. frame
     replay_frame(runs, start, circuit, n_circ, corr, corr_seq, fails, node_qubit, err,
-                 max_weight)
+                 max_weight, product_weight)
 
     # 7. completeness
     missing = [p for p in range(n_circ) if p not in runs]

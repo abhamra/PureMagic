@@ -99,6 +99,7 @@ impl PauliProduct {
             max_qubit,
             id: product_id,
             gate_type: GateType::T,
+            max_weight: None,
         }
     }
 

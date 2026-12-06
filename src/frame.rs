@@ -868,13 +868,14 @@ fn cost(kind: Kind) -> usize {
 /// placed at once after the last one on each of its qubits, as in the layering
 /// downstream, but T gates fail with probability `p_fail` (seeded), and every operation goes
 /// through the correction frame exactly as the scheduler does it: Cliffords
-/// push through it, absorbed corrections widen products up to `max_weight`
-/// (0: none), and corrections that would widen one past that are emitted first,
+/// push through it, absorbed corrections widen products up to the weight limit
+/// each operation carries (0: none), and corrections that would widen one past
+/// that are emitted first,
 /// holding their qubits three cycles. Routing and magic
 /// supply are left out, so this is a depth, not a schedule.
 pub(crate) fn predicted_depth_with_failures<'a>(
-    ops: impl Iterator<Item = (Kind, &'a [Operator])>, n_qubits: usize, max_weight: usize,
-    p_fail: f64, seed: u64,
+    ops: impl Iterator<Item = (Kind, &'a [Operator], usize)>, n_qubits: usize, p_fail: f64,
+    seed: u64,
 ) -> usize {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -893,7 +894,7 @@ pub(crate) fn predicted_depth_with_failures<'a>(
             frame.emitted_as(s, &ops);
         }
     };
-    for (kind, ops) in ops {
+    for (kind, ops, max_weight) in ops {
         match kind {
             Kind::T | Kind::M => {
                 let orig = sorted(ops);

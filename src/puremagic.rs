@@ -84,8 +84,9 @@ struct Args {
     record_cultivation_dist: bool,
     /// The weight limit the circuit was transpiled with (0: none). A T gate or
     /// measurement absorbs T-failure corrections, widening onto other qubits, up to
-    /// this weight. Default: the circuit's `# max-weight N` header, else N from a
-    /// `.transN` file name, else none
+    /// this weight. Overrides every `# max-weight N` directive in the circuit. Default:
+    /// each product's last directive before it (a circuit transpiled with
+    /// `--auto_segments` has one per segment), else N from a `.transN` file name, else none
     #[arg(long)]
     max_weight: Option<usize>,
     #[arg(
@@ -179,9 +180,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.record_cultivation_dist,
     );
 
-    let (max_weight, source) = sched.input.circuit.resolve_max_weight(args.max_weight);
-    sched.max_weight = max_weight;
-    println!("Max weight: {} (from {})", max_weight, source);
+    sched.max_weight_override = args.max_weight;
+    let circuit = &sched.input.circuit;
+    let weights = circuit.max_weights(args.max_weight);
+    if weights.len() > 1 {
+        let counts: Vec<String> = weights
+            .iter()
+            .map(|&w| {
+                let n = (0..circuit.pps.len())
+                    .filter(|&i| circuit.product_max_weight(i as i32, args.max_weight) == w)
+                    .count();
+                format!("{} products at {}", n, w)
+            })
+            .collect();
+        println!("Max weight: mixed (from circuit directives; {})", counts.join(", "));
+    } else {
+        let (max_weight, source) = circuit.resolve_max_weight(args.max_weight);
+        println!("Max weight: {} (from {})", max_weight, source);
+    }
 
     if args.trace {
         sched.enable_trace(&format!(

@@ -106,14 +106,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.failure_seeds > 0 {
         let (w, source) = circuit.resolve_max_weight(args.max_weight);
-        let steps: Vec<(Kind, Vec<pauliproduct::Operator>)> = circuit
+        let steps: Vec<(Kind, Vec<pauliproduct::Operator>, usize)> = circuit
             .pps
             .iter()
             .map(|pp| {
                 let g = pp.gate_type;
+                let limit = circuit.product_max_weight(pp.id, args.max_weight);
                 let q0 = pp.operators[0].qubit;
                 let one = |b| vec![pauliproduct::Operator { qubit: q0, basis: b }];
-                if g.is_t() {
+                let (kind, ops) = if g.is_t() {
                     (Kind::T, pp.operators.clone())
                 } else if g.is_m() {
                     (Kind::M, pp.operators.clone())
@@ -123,14 +124,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (Kind::SX, one('X'))
                 } else {
                     (Kind::CX, pp.operators.clone())
-                }
+                };
+                (kind, ops, limit)
             })
             .collect();
         let run = |p: f64, seed: u64| {
             predicted_depth_with_failures(
-                steps.iter().map(|(k, o)| (*k, &o[..])),
+                steps.iter().map(|(k, o, l)| (*k, &o[..], *l)),
                 n_data_qubits,
-                w,
                 p,
                 seed,
             )
@@ -138,7 +139,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let base = run(0.0, 0);
         let mean = (0..args.failure_seeds).map(|s| run(0.5, s)).sum::<usize>() as f64
             / args.failure_seeds as f64;
-        println!("Max weight: {} (from {})", w, source);
+        if circuit.max_weights(args.max_weight).len() > 1 {
+            println!("Max weight: mixed (from circuit directives)");
+        } else {
+            println!("Max weight: {} (from {})", w, source);
+        }
         println!("Predicted depth: {} without failures, {:.1} with failures", base, mean);
     }
 

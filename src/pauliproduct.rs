@@ -79,6 +79,9 @@ pub(crate) struct PauliProduct {
     pub max_qubit: u16,
     pub id: i32,
     pub gate_type: GateType,
+    /// The weight limit from the last `# max-weight N` directive before this
+    /// product in its circuit file (0: no limit), if there was one.
+    pub max_weight: Option<usize>,
 }
 
 impl Default for PauliProduct {
@@ -90,6 +93,7 @@ impl Default for PauliProduct {
             children: Vec::new(),
             id: -1,
             gate_type: GateType::T,
+            max_weight: None,
         }
     }
 }

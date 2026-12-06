@@ -8,6 +8,7 @@ use clap::Parser;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
 
 #[allow(dead_code)]
@@ -45,6 +46,21 @@ struct Args {
     /// weight threshold; always on under --auto.
     #[arg(long = "defer_trailing", default_value_t = false)]
     defer_trailing: bool,
+
+    /// Split the circuit into segments of --segment_ts T gates and choose a max Pauli-product
+    /// weight (1 or no limit) for each one. The choice is currently random (seeded with
+    /// --seed), a placeholder for a real selector. Ignores --max_width; implies
+    /// --defer_trailing.
+    #[arg(long = "auto_segments", default_value_t = false, conflicts_with = "auto")]
+    auto_segments: bool,
+
+    /// T gates per segment under --auto_segments.
+    #[arg(long = "segment_ts", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+    segment_ts: u64,
+
+    /// Seed for the segment weight selector under --auto_segments.
+    #[arg(long = "seed", default_value_t = 29)]
+    seed: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +190,9 @@ impl fmt::Display for TransClifford {
 enum TransItem {
     Pauli(TransPauli),
     Clifford(TransClifford),
+    /// The weight limit (0: none) for the products after it, up to the next marker.
+    /// Written as a `# max-weight N` directive.
+    MaxWeight(i32),
 }
 
 impl fmt::Display for TransItem {
@@ -181,6 +200,7 @@ impl fmt::Display for TransItem {
         match self {
             TransItem::Pauli(p) => write!(f, "{}", p),
             TransItem::Clifford(c) => write!(f, "{}", c),
+            TransItem::MaxWeight(w) => write!(f, "# max-weight {}", w),
         }
     }
 }
@@ -663,7 +683,23 @@ fn transpile(n_qubits: usize, gates: &[QasmGate], max_weight: i32) -> Vec<TransI
 fn transpile_full(
     n_qubits: usize, gates: &[QasmGate], max_weight: i32, defer_trailing: bool,
 ) -> Vec<TransItem> {
-    let effective_max_weight = if max_weight <= 0 { n_qubits + 1 } else { max_weight as usize };
+    let mut items = transpile_segmented(n_qubits, gates, &|_| max_weight, defer_trailing);
+    items.retain(|i| !matches!(i, TransItem::MaxWeight(_)));
+    items
+}
+
+/// Transpiles with a weight limit per gate: `weight_at(i)` is the limit (0: none) for
+/// `gates[i]`, and the Z measurements appended after the last gate take the limit of
+/// `weight_at(gates.len())`. A [`TransItem::MaxWeight`] marker precedes the first T gate
+/// or measurement and each one whose limit differs from the one before.
+///
+/// Changing the limit needs no forced flush: entering a lower limit flushes the Clifford
+/// queue at the first T gate that conjugates past it, exactly as a fixed limit would.
+fn transpile_segmented(
+    n_qubits: usize, gates: &[QasmGate], weight_at: &dyn Fn(usize) -> i32, defer_trailing: bool,
+) -> Vec<TransItem> {
+    let effective = |w: i32| if w <= 0 { n_qubits + 1 } else { w as usize };
+    let mut current_weight: Option<i32> = None;
 
     let mut tableau = Tableau::new(n_qubits);
     let mut ops: Vec<TransItem> = Vec::new();
@@ -719,7 +755,15 @@ fn transpile_full(
         *tableau = tableau_of(clifford_queue, n_qubits);
     }
 
-    for gate in &gates_with_measurements {
+    for (gate_idx, gate) in gates_with_measurements.iter().enumerate() {
+        if matches!(gate, QasmGate::T { .. } | QasmGate::Tdg { .. } | QasmGate::Measure { .. }) {
+            let w = weight_at(gate_idx.min(gates.len()));
+            if current_weight != Some(w) {
+                current_weight = Some(w);
+                ops.push(TransItem::MaxWeight(w));
+            }
+        }
+        let effective_max_weight = effective(current_weight.unwrap_or(0));
         match gate {
             QasmGate::Clifford1Q { gate: g, qubit } => {
                 clifford_queue.push(gate.clone());
@@ -808,6 +852,7 @@ fn predicted_depth(items: &[TransItem], n_qubits: usize) -> usize {
                 (pauli_support(p), if p.label == "M" { LAYER_COST_M } else { LAYER_COST_T })
             }
             TransItem::Clifford(c) => clifford_support(c),
+            TransItem::MaxWeight(_) => continue,
         };
         layers.place(&qubits, cost);
     }
@@ -825,8 +870,12 @@ const CANDIDATE_WEIGHTS: [i32; 2] = [1, 0];
 /// Seeds the failure-aware depth is averaged over.
 const FAILURE_SEEDS: u64 = 3;
 
-/// The operations of a transpiled circuit as the correction frame sees them.
-fn frame_steps(items: &[TransItem]) -> Vec<(frame::Kind, Vec<pauliproduct::Operator>)> {
+/// The operations of a transpiled circuit as the correction frame sees them, each with
+/// the weight limit it runs under: `max_weight` until the first [`TransItem::MaxWeight`]
+/// marker, then the marker's.
+fn frame_steps(
+    items: &[TransItem], max_weight: i32,
+) -> Vec<(frame::Kind, Vec<pauliproduct::Operator>, usize)> {
     use frame::Kind;
     use pauliproduct::Operator;
     let on = |ops: &[char]| -> Vec<Operator> {
@@ -836,17 +885,24 @@ fn frame_steps(items: &[TransItem]) -> Vec<(frame::Kind, Vec<pauliproduct::Opera
             .map(|(q, &c)| Operator { qubit: q as u16, basis: c })
             .collect()
     };
+    let mut limit = max_weight.max(0) as usize;
     items
         .iter()
-        .map(|item| match item {
-            TransItem::Pauli(p) => (if p.label == "M" { Kind::M } else { Kind::T }, on(&p.ops)),
+        .filter_map(|item| match item {
+            TransItem::Pauli(p) => {
+                Some((if p.label == "M" { Kind::M } else { Kind::T }, on(&p.ops), limit))
+            }
             TransItem::Clifford(c) => {
                 let kind = match c.name.as_str() {
                     "CX" => Kind::CX,
                     "SX" | "SXdg" => Kind::SX,
                     _ => Kind::S,
                 };
-                (kind, on(&c.ops))
+                Some((kind, on(&c.ops), limit))
+            }
+            TransItem::MaxWeight(w) => {
+                limit = (*w).max(0) as usize;
+                None
             }
         })
         .collect()
@@ -854,15 +910,15 @@ fn frame_steps(items: &[TransItem]) -> Vec<(frame::Kind, Vec<pauliproduct::Opera
 
 /// Predicted depth with T-injection failures, averaged over [`FAILURE_SEEDS`]: the
 /// layering of [`predicted_depth`], plus the corrections failures leave, which widen
-/// products up to `max_weight` or are emitted as gates (see `frame.rs`).
+/// products up to their weight limit or are emitted as gates (see `frame.rs`). Products
+/// before any [`TransItem::MaxWeight`] marker take `max_weight`.
 fn failure_aware_depth(items: &[TransItem], n_qubits: usize, max_weight: i32) -> f64 {
-    let steps = frame_steps(items);
+    let steps = frame_steps(items, max_weight);
     let total: usize = (0..FAILURE_SEEDS)
         .map(|seed| {
             frame::predicted_depth_with_failures(
-                steps.iter().map(|(k, o)| (*k, &o[..])),
+                steps.iter().map(|(k, o, l)| (*k, &o[..], *l)),
                 n_qubits,
-                max_weight.max(0) as usize,
                 0.5,
                 seed,
             )
@@ -894,6 +950,120 @@ fn transpile_best(n_qubits: usize, gates: &[QasmGate]) -> (Vec<TransItem>, i32) 
     (items, weight)
 }
 
+/// Splits `gates` into contiguous segments of `segment_ts` T gates each (the last may hold
+/// fewer). Each boundary falls just before a T gate, so the Cliffords leading up to a
+/// segment's first T gate belong to it. Covers every gate; a circuit with no T gates is
+/// one segment.
+fn segments_by_t_count(gates: &[QasmGate], segment_ts: usize) -> Vec<Range<usize>> {
+    let mut starts = vec![0];
+    let mut n_ts = 0usize;
+    let mut last_t = 0usize;
+    for (i, g) in gates.iter().enumerate() {
+        if matches!(g, QasmGate::T { .. } | QasmGate::Tdg { .. }) {
+            if n_ts > 0 && n_ts % segment_ts == 0 {
+                // Start the new segment just after the previous segment's last T gate.
+                starts.push(last_t + 1);
+            }
+            n_ts += 1;
+            last_t = i;
+        }
+    }
+    let mut ends: Vec<usize> = starts[1..].to_vec();
+    ends.push(gates.len());
+    starts.into_iter().zip(ends).map(|(a, b)| a..b).collect()
+}
+
+/// Chooses a weight limit for each segment of a circuit.
+trait SegmentWeightSelector {
+    /// One weight per segment, each from [`CANDIDATE_WEIGHTS`] (0: no limit).
+    /// `segments` partition `gates` in order. An implementation may transpile candidate
+    /// assignments itself, with [`transpile_with_segment_weights`], and score them with
+    /// [`predicted_depth`] or [`failure_aware_depth`].
+    fn select(
+        &mut self, n_qubits: usize, gates: &[QasmGate], segments: &[Range<usize>],
+    ) -> Vec<i32>;
+
+    /// A short description for the log.
+    fn name(&self) -> String;
+}
+
+/// Placeholder selector: a uniformly random candidate weight per segment, seeded.
+struct RandomSelector {
+    rng: rand::rngs::StdRng,
+    seed: u64,
+}
+
+impl RandomSelector {
+    fn new(seed: u64) -> Self {
+        use rand::SeedableRng;
+        RandomSelector { rng: rand::rngs::StdRng::seed_from_u64(seed), seed }
+    }
+}
+
+impl SegmentWeightSelector for RandomSelector {
+    fn select(&mut self, _: usize, _: &[QasmGate], segments: &[Range<usize>]) -> Vec<i32> {
+        use rand::seq::SliceRandom;
+        segments.iter().map(|_| *CANDIDATE_WEIGHTS.choose(&mut self.rng).unwrap()).collect()
+    }
+
+    fn name(&self) -> String {
+        format!("random (seed {})", self.seed)
+    }
+}
+
+/// Transpiles with weight `weights[k]` for every gate in `segments[k]` (with
+/// `--defer_trailing`, as under `--auto`). `segments` must partition `gates` in order.
+fn transpile_with_segment_weights(
+    n_qubits: usize, gates: &[QasmGate], segments: &[Range<usize>], weights: &[i32],
+) -> Vec<TransItem> {
+    assert_eq!(segments.len(), weights.len());
+    let weight_at = |i: usize| {
+        // The first segment starting after gate i, less one; the appended measurements
+        // (i == gates.len()) fall in the last segment.
+        let k = segments.partition_point(|r| r.start <= i);
+        weights[k.saturating_sub(1)]
+    };
+    transpile_segmented(n_qubits, gates, &weight_at, true)
+}
+
+/// Splits the circuit into segments of `segment_ts` T gates, lets `selector` choose each
+/// one's weight limit, and transpiles with them. Returns the items and the first
+/// segment's weight, for the file header.
+fn transpile_auto_segments(
+    n_qubits: usize, gates: &[QasmGate], segment_ts: usize,
+    selector: &mut dyn SegmentWeightSelector,
+) -> (Vec<TransItem>, i32) {
+    let segments = segments_by_t_count(gates, segment_ts);
+    let weights = selector.select(n_qubits, gates, &segments);
+    assert_eq!(weights.len(), segments.len(), "selector must choose one weight per segment");
+    let items = transpile_with_segment_weights(n_qubits, gates, &segments, &weights);
+    println!(
+        "Segments: {} of up to {} T gates, selector {}",
+        segments.len(),
+        segment_ts,
+        selector.name()
+    );
+    for (k, (r, w)) in segments.iter().zip(&weights).enumerate() {
+        let n_ts = gates[r.clone()]
+            .iter()
+            .filter(|g| matches!(g, QasmGate::T { .. } | QasmGate::Tdg { .. }))
+            .count();
+        println!(
+            "  segment {:<4} gates {:>8}..{:<8} {:>6} T gates  max_width {}",
+            k, r.start, r.end, n_ts, w
+        );
+    }
+    let n_unlimited = weights.iter().filter(|&&w| w == 0).count();
+    println!(
+        "Selected {} segments at max_width 1, {} at no limit (predicted depth {}, {:.1} with failures)",
+        weights.len() - n_unlimited,
+        n_unlimited,
+        predicted_depth(&items, n_qubits),
+        failure_aware_depth(&items, n_qubits, weights[0])
+    );
+    (items, weights[0])
+}
+
 /// Writes the products, after a `# max-weight N` header (0: no limit) that tells the
 /// scheduler how far T-failure corrections may widen a product.
 fn write_trans(
@@ -904,9 +1074,17 @@ fn write_trans(
     writeln!(writer, "# max-weight {}", max_weight)?;
     let mut n_ts = 0usize;
     let mut n_cliffords = 0usize;
+    let mut current = max_weight;
 
     for item in items {
         match item {
+            TransItem::MaxWeight(w) => {
+                // The header covers the first segment; write only actual changes.
+                if *w != current {
+                    writeln!(writer, "{}", item)?;
+                    current = *w;
+                }
+            }
             TransItem::Pauli(p) => {
                 writeln!(writer, "{}", p)?;
                 if p.label == "T" {
@@ -924,6 +1102,7 @@ fn write_trans(
 }
 
 fn count_stats(items: &[TransItem]) -> (usize, usize, usize, f64) {
+    let n_markers = items.iter().filter(|i| matches!(i, TransItem::MaxWeight(_))).count();
     let n_cliffords = items.iter().filter(|i| matches!(i, TransItem::Clifford(_))).count();
     let pps: Vec<&TransPauli> = items
         .iter()
@@ -943,7 +1122,7 @@ fn count_stats(items: &[TransItem]) -> (usize, usize, usize, f64) {
     } else {
         0.0
     };
-    (n_cliffords, n_pps, items.len(), avg_weight)
+    (n_cliffords, n_pps, items.len() - n_markers, avg_weight)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -989,6 +1168,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.auto {
         println!("Weight selection: auto (lowest failure-aware predicted depth, weight 1 or none)");
+    } else if args.auto_segments {
+        println!("Weight selection: per segment of {} T gates (weight 1 or none)", args.segment_ts);
     } else {
         println!("Weight selection: fixed (max weight {})", args.max_width);
     }
@@ -996,6 +1177,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _tableau_timer = Timer::new("tableau");
     let (items, weight) = if args.auto {
         transpile_best(n_qubits, &gates)
+    } else if args.auto_segments {
+        let mut selector = RandomSelector::new(args.seed);
+        transpile_auto_segments(n_qubits, &gates, args.segment_ts as usize, &mut selector)
     } else {
         (transpile_full(n_qubits, &gates, args.max_width, args.defer_trailing), args.max_width)
     };
@@ -1047,6 +1231,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Auto-selected output must not collide with the .trans<N> sweep artifacts.
         if args.auto {
             format!("{}.transauto", output_stem)
+        } else if args.auto_segments {
+            format!("{}.transseg", output_stem)
         } else {
             format!("{}.trans{}", output_stem, args.max_width)
         }
@@ -1352,6 +1538,7 @@ mod tests {
             .map(|i| match i {
                 TransItem::Pauli(p) => pauli_support(p),
                 TransItem::Clifford(c) => clifford_support(c).0,
+                TransItem::MaxWeight(_) => unreachable!("transpile_full strips markers"),
             })
             .collect();
         let mut parents: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
@@ -1393,6 +1580,7 @@ mod tests {
             let support = match item {
                 TransItem::Pauli(p) => pauli_support(p),
                 TransItem::Clifford(c) => clifford_support(c).0,
+                TransItem::MaxWeight(_) => unreachable!("transpile_full strips markers"),
             };
             max_layer = max_layer.max(lm.place(&support, 1));
         }
@@ -1618,5 +1806,170 @@ mod tests {
                 q
             );
         }
+    }
+
+    /// A seeded random circuit of H/S/CX/T gates on `n` qubits, entangling enough that
+    /// weight 1 and no limit transpile it differently.
+    fn random_circuit(n: usize, n_gates: usize, seed: u64) -> Vec<QasmGate> {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        (0..n_gates)
+            .map(|_| {
+                let q = rng.gen_range(0..n);
+                match rng.gen_range(0..4) {
+                    0 => QasmGate::Clifford1Q { gate: Gate1Q::H, qubit: q },
+                    1 => QasmGate::Clifford1Q { gate: Gate1Q::S, qubit: q },
+                    2 => {
+                        let t = (q + rng.gen_range(1..n)) % n;
+                        QasmGate::Clifford2Q { gate: Gate2Q::CX, control: q, target: t }
+                    }
+                    _ => QasmGate::T { qubit: q },
+                }
+            })
+            .collect()
+    }
+
+    fn is_t(g: &QasmGate) -> bool {
+        matches!(g, QasmGate::T { .. } | QasmGate::Tdg { .. })
+    }
+
+    fn without_markers(items: &[TransItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter(|i| !matches!(i, TransItem::MaxWeight(_)))
+            .map(|i| i.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn segments_partition_the_gates_by_t_count() {
+        let gates = random_circuit(4, 200, 1);
+        let n_ts = gates.iter().filter(|g| is_t(g)).count();
+        for segment_ts in [1, 3, 7, n_ts, n_ts + 5] {
+            let segs = segments_by_t_count(&gates, segment_ts);
+            assert_eq!(segs.first().unwrap().start, 0);
+            assert_eq!(segs.last().unwrap().end, gates.len());
+            for w in segs.windows(2) {
+                assert_eq!(w[0].end, w[1].start, "segments must be contiguous");
+            }
+            assert_eq!(segs.len(), n_ts.div_ceil(segment_ts).max(1));
+            for (k, r) in segs.iter().enumerate() {
+                let ts = gates[r.clone()].iter().filter(|g| is_t(g)).count();
+                if k + 1 < segs.len() {
+                    assert_eq!(ts, segment_ts, "segment {} at segment_ts {}", k, segment_ts);
+                    // Each boundary falls just after a T gate.
+                    assert!(is_t(&gates[r.end - 1]));
+                } else {
+                    assert!(ts >= 1 && ts <= segment_ts);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segments_of_a_circuit_without_t_gates_is_one_segment() {
+        let gates = vec![QasmGate::Clifford1Q { gate: Gate1Q::H, qubit: 0 }];
+        assert_eq!(segments_by_t_count(&gates, 4), vec![0..1]);
+    }
+
+    #[test]
+    fn uniform_segment_weights_match_a_fixed_weight() {
+        for seed in 0..5 {
+            let gates = random_circuit(5, 150, seed);
+            let segs = segments_by_t_count(&gates, 4);
+            for w in CANDIDATE_WEIGHTS {
+                let seg = transpile_with_segment_weights(5, &gates, &segs, &vec![w; segs.len()]);
+                let fixed = transpile_full(5, &gates, w, true);
+                assert_eq!(without_markers(&seg), without_markers(&fixed), "seed {} w {}", seed, w);
+                // One marker: the limit never changes.
+                assert_eq!(seg.iter().filter(|i| matches!(i, TransItem::MaxWeight(_))).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_segment_weights_hold_t_products_to_their_segment_limit() {
+        for seed in 0..5 {
+            let gates = random_circuit(5, 200, seed);
+            let segs = segments_by_t_count(&gates, 3);
+            let weights: Vec<i32> =
+                (0..segs.len()).map(|k| if k % 2 == 0 { 1 } else { 0 }).collect();
+            let items = transpile_with_segment_weights(5, &gates, &segs, &weights);
+            let mut limit = None;
+            let mut markers = Vec::new();
+            let mut n_ts = 0;
+            for item in &items {
+                match item {
+                    TransItem::MaxWeight(w) => {
+                        limit = Some(*w);
+                        markers.push(*w);
+                    }
+                    TransItem::Pauli(p) if p.label == "T" => {
+                        n_ts += 1;
+                        let w = pauli_support(p).len();
+                        assert!(limit.is_some(), "a T product before any marker");
+                        if limit == Some(1) {
+                            assert_eq!(w, 1, "seed {}: weight-{} T in a weight-1 segment", seed, w);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(n_ts, gates.iter().filter(|g| is_t(g)).count());
+            // Markers alternate, one per segment (the measurements share the last one's).
+            assert_eq!(markers, weights, "seed {}", seed);
+        }
+    }
+
+    #[test]
+    fn written_directives_mark_only_changes_of_limit() {
+        let gates = random_circuit(4, 120, 3);
+        let segs = segments_by_t_count(&gates, 5);
+        assert!(segs.len() >= 3);
+        let directives = |items: &[TransItem], header: i32| {
+            let f = NamedTempFile::new().unwrap();
+            let path = f.path().to_string_lossy().to_string();
+            write_trans(&path, items, header).unwrap();
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|l| l.starts_with("# max-weight"))
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+        };
+        let uniform = transpile_with_segment_weights(4, &gates, &segs, &vec![1; segs.len()]);
+        assert_eq!(directives(&uniform, 1), vec!["# max-weight 1"]);
+        let mut weights = vec![1; segs.len()];
+        weights[1] = 0;
+        let mixed = transpile_with_segment_weights(4, &gates, &segs, &weights);
+        assert_eq!(directives(&mixed, 1), vec![
+            "# max-weight 1",
+            "# max-weight 0",
+            "# max-weight 1"
+        ]);
+    }
+
+    #[test]
+    fn random_selector_is_reproducible_and_picks_candidates() {
+        let gates = random_circuit(4, 300, 2);
+        let segs = segments_by_t_count(&gates, 2);
+        let a = RandomSelector::new(7).select(4, &gates, &segs);
+        let b = RandomSelector::new(7).select(4, &gates, &segs);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), segs.len());
+        assert!(a.iter().all(|w| CANDIDATE_WEIGHTS.contains(w)));
+        // Over this many segments a fair coin picks both.
+        assert!(a.contains(&1) && a.contains(&0));
+    }
+
+    #[test]
+    fn failure_aware_depth_reads_limits_from_markers() {
+        // Markers override the default weight passed in, so the default does not matter
+        // once the first marker precedes every product.
+        let gates = random_circuit(5, 200, 4);
+        let segs = segments_by_t_count(&gates, 4);
+        let weights: Vec<i32> = (0..segs.len()).map(|k| if k % 2 == 0 { 0 } else { 1 }).collect();
+        let items = transpile_with_segment_weights(5, &gates, &segs, &weights);
+        assert_eq!(failure_aware_depth(&items, 5, 0), failure_aware_depth(&items, 5, 1));
     }
 }

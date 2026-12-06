@@ -315,10 +315,11 @@ pub(crate) struct Scheduler {
     /// The S_P corrections failed T gates owe, each over all of its gate's qubits
     /// (see `frame.rs`).
     frame: CorrectionFrame,
-    /// The weight limit the circuit was transpiled with (0: none). A T gate or
-    /// measurement absorbs owed corrections, widening onto other qubits, as long
-    /// as it stays within this; a correction that would take it past is emitted.
-    pub(crate) max_weight: usize,
+    /// A weight limit for every product (0: none), overriding the circuit's own
+    /// `# max-weight` directives. A T gate or measurement absorbs owed corrections,
+    /// widening onto other qubits, as long as it stays within its limit (see
+    /// [`Scheduler::limit_for`]); a correction that would take it past is emitted.
+    pub(crate) max_weight_override: Option<usize>,
     /// Qubits beyond their own that products widened onto this lcycle: no other
     /// product may touch them in it.
     widened_qubits: Vec<u16>,
@@ -421,7 +422,7 @@ impl Scheduler {
             pp_paths: Vec::new(),
             current_lcycle: 0,
             frame: CorrectionFrame::new(n_qubits),
-            max_weight: 0,
+            max_weight_override: None,
             widened_qubits: Vec::new(),
             dynamic_m: HashSet::new(),
             qubit_locked_until: vec![0; n_qubits],
@@ -775,6 +776,13 @@ impl Scheduler {
         })
     }
 
+    /// The weight limit product `pp_id` runs under (0: none): the override if set,
+    /// else the circuit's last `# max-weight` directive before it.
+    #[inline]
+    pub(crate) fn limit_for(&self, pp_id: i32) -> usize {
+        self.input.circuit.product_max_weight(pp_id, self.max_weight_override)
+    }
+
     /// Passes a T gate or measurement through the correction frame. If it can
     /// run, its terminals are pointed at the operators it runs about (recorded in
     /// `t_conjugated_bases` when they differ).
@@ -788,7 +796,8 @@ impl Scheduler {
         let orig = sorted(orig);
         // The transpiler's limit does not bound measurements, so a product may be
         // written wider than it. It may always run as wide as written.
-        let limit = if self.max_weight == 0 { 0 } else { self.max_weight.max(orig.len()) };
+        let max_weight = self.limit_for(pp_id);
+        let limit = if max_weight == 0 { 0 } else { max_weight.max(orig.len()) };
         let ops = match self.frame.pass_rotation(&orig, limit) {
             Pass::Blocked(slot) => return Rotation::Emit(slot),
             Pass::Run(ops) => ops,
@@ -1157,6 +1166,7 @@ impl Scheduler {
             parents: vec![],
             children: vec![],
             max_qubit: ops.iter().map(|o| o.qubit).max().unwrap_or(0),
+            max_weight: None,
         };
         self.input.circuit.pps.push(s_pp);
         let terminals = operators_to_node_ids(&self.input.topo, &ops);
@@ -1287,7 +1297,7 @@ impl Scheduler {
             // weight limit and an owed multi-qubit correction to pass it.
             if gate_type.is_t()
                 && *n_avail_magic == 0
-                && (self.max_weight == 0 || !self.frame.has_multi())
+                && (self.limit_for(pp_id) == 0 || !self.frame.has_multi())
             {
                 let pp = self.input.circuit.product(pp_id);
                 Self::mark_blocked_product_as_used(&mut self.used, &self.input.topo, pp);
@@ -1735,7 +1745,18 @@ impl Scheduler {
         let topo = &self.input.topo;
         writeln!(w, "circuit {}", self.input.circuit.circuit_fname)?;
         writeln!(w, "products {}", self.n_circuit_products)?;
-        writeln!(w, "max-weight {}", self.max_weight)?;
+        // The loosest limit any product runs under (0 if any has none), then each
+        // circuit product's own limit where they differ.
+        let n_circ = self.n_circuit_products;
+        let limits: Vec<usize> = (0..n_circ as i32).map(|id| self.limit_for(id)).collect();
+        let loosest =
+            if limits.contains(&0) { 0 } else { limits.iter().copied().max().unwrap_or(0) };
+        writeln!(w, "max-weight {}", loosest)?;
+        if limits.iter().any(|&l| l != loosest) {
+            for (id, l) in limits.iter().enumerate() {
+                writeln!(w, "pw {} {}", id, l)?;
+            }
+        }
         for id in 0..topo.n_nodes as u16 {
             let t = match topo.node(id).node_type {
                 NodeType::Data => 'D',
@@ -2379,7 +2400,7 @@ mod tests {
         // two-qubit S held three lcycles.
         // The second product puts qubit 1 in the circuit. It commutes with ZZ.
         let mut sched = build_scheduler(&["+X___<T>", "+_Z__<M>"], 0);
-        sched.max_weight = 1;
+        sched.max_weight_override = Some(1);
         sched.frame.add_failure(&[op(0, 'Z'), op(1, 'Z')]);
         let trace = NamedTempFile::new().unwrap();
         sched.enable_trace(&trace.path().to_string_lossy()).unwrap();
@@ -2577,7 +2598,7 @@ mod tests {
         // like any Y operator. With a weight limit of 1, X on qubit 1 cannot absorb
         // the owed Y0 Z1 (it would run about Y0 Y1), so S_{Y0 Z1} is emitted first.
         let mut sched = build_scheduler(&["+_X__<T>"], 0);
-        sched.max_weight = 1;
+        sched.max_weight_override = Some(1);
         sched.frame.add_failure(&[op(0, 'Y'), op(1, 'Z')]);
         let trace = NamedTempFile::new().unwrap();
         sched.enable_trace(&trace.path().to_string_lossy()).unwrap();
