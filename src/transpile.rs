@@ -47,23 +47,57 @@ struct Args {
     #[arg(long = "defer_trailing", default_value_t = false)]
     defer_trailing: bool,
 
-    /// Split the circuit into segments of --segment_ts T gates and choose a max Pauli-product
-    /// weight (1 or no limit) for each one. The choice is currently random (seeded with
-    /// --seed), a placeholder for a real selector. Ignores --max_width; implies
-    /// --defer_trailing.
+    /// Choose a max Pauli-product weight (1 or no limit) per segment of the circuit, with
+    /// --selector. Ignores --max_width.
     #[arg(long = "auto_segments", default_value_t = false, conflicts_with = "auto")]
     auto_segments: bool,
 
-    /// T gates per segment under --auto_segments.
-    #[arg(long = "segment_ts", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
-    segment_ts: u64,
+    /// How --auto_segments chooses. dp: a beam-pruned DP over windows of about --window_ts
+    /// T gates, each window at weight 1 or none, each boundary carrying or flushing the
+    /// Clifford queue; honours --defer_trailing (off by default). random: a seeded random
+    /// weight per window, carrying across every boundary, with --defer_trailing implied.
+    #[arg(long = "selector", value_enum, default_value_t = SelectorKind::Dp)]
+    selector: SelectorKind,
 
-    /// Seed for the segment weight selector under --auto_segments.
+    /// T gates per window under --auto_segments.
+    #[arg(long = "window_ts", visible_alias = "segment_ts", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+    window_ts: u64,
+
+    /// Window layout for --selector dp.
+    #[arg(long = "windows", value_enum, default_value_t = WindowMode::Adaptive)]
+    windows: WindowMode,
+
+    /// States the DP keeps per boundary, for clean and for carrying states each.
+    #[arg(long = "beam", default_value_t = 32, value_parser = clap::value_parser!(u64).range(1..))]
+    beam: u64,
+
+    /// Best DP paths compared at the end, alongside the global weights.
+    #[arg(long = "candidates", default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..))]
+    candidates: u64,
+
+    /// Score for picking among the final candidates: failure-aware predicted depth
+    /// (failures), or plain predicted depth (depth, for runs without T failures).
+    #[arg(long = "objective", value_enum, default_value_t = Objective::Failures)]
+    objective: Objective,
+
+    /// Seed for --selector random.
     #[arg(long = "seed", default_value_t = 29)]
     seed: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
+enum SelectorKind {
+    Dp,
+    Random,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Objective {
+    Depth,
+    Failures,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum QasmGate {
     Clifford1Q { gate: Gate1Q, qubit: usize },
     Clifford2Q { gate: Gate2Q, control: usize, target: usize },
@@ -698,37 +732,74 @@ fn transpile_full(
 fn transpile_segmented(
     n_qubits: usize, gates: &[QasmGate], weight_at: &dyn Fn(usize) -> i32, defer_trailing: bool,
 ) -> Vec<TransItem> {
-    let effective = |w: i32| if w <= 0 { n_qubits + 1 } else { w as usize };
-    let mut current_weight: Option<i32> = None;
-
-    let mut tableau = Tableau::new(n_qubits);
+    warn_if_no_t(gates);
+    let mut state = TranspileState::new(n_qubits, defer_trailing);
     let mut ops: Vec<TransItem> = Vec::new();
-    let mut clifford_queue: Vec<QasmGate> = Vec::new();
+    for (gate_idx, gate) in with_appended_measurements(gates, n_qubits).iter().enumerate() {
+        state.feed(gate, weight_at(gate_idx.min(gates.len())), &mut ops);
+    }
+    ops
+}
 
-    let has_t = gates.iter().any(|g| matches!(g, QasmGate::T { .. } | QasmGate::Tdg { .. }));
-    if !has_t {
+fn warn_if_no_t(gates: &[QasmGate]) {
+    if !gates.iter().any(|g| matches!(g, QasmGate::T { .. } | QasmGate::Tdg { .. })) {
         eprintln!("Warning: circuit has no T gates");
     }
+}
 
-    // Append Z-basis measurements for any qubit not already measured.
-    let mut gates_with_measurements = gates.to_vec();
-    let measured: Vec<bool> = {
-        let mut m = vec![false; n_qubits];
-        for g in gates {
-            if let QasmGate::Measure { qubit } = g {
-                m[*qubit] = true;
-            }
-        }
-        m
-    };
-    for (q, &has_m) in measured.iter().enumerate() {
-        if !has_m {
-            gates_with_measurements.push(QasmGate::Measure { qubit: q });
+/// Z-basis measurements for every qubit `gates` does not already measure, in qubit order.
+fn appended_measurements(gates: &[QasmGate], n_qubits: usize) -> Vec<QasmGate> {
+    let mut measured = vec![false; n_qubits];
+    for g in gates {
+        if let QasmGate::Measure { qubit } = g {
+            measured[*qubit] = true;
         }
     }
+    (0..n_qubits).filter(|&q| !measured[q]).map(|q| QasmGate::Measure { qubit: q }).collect()
+}
 
-    let mut last_weight: Option<usize> = None;
-    let mut layers = LayerModel::new(n_qubits);
+/// `gates` followed by [`appended_measurements`].
+fn with_appended_measurements(gates: &[QasmGate], n_qubits: usize) -> Vec<QasmGate> {
+    let mut all = gates.to_vec();
+    all.extend(appended_measurements(gates, n_qubits));
+    all
+}
+
+/// Everything the transpiler carries from one gate to the next: the queued Cliffords and
+/// their tableau, the last T gate's conjugated weight (for the measurement flush rule),
+/// the current weight limit (for markers), and the layering of what has been emitted so far.
+///
+/// The layering is exactly [`predicted_depth`] of the items emitted, so a search over weight
+/// choices can branch on a cloned state and read each branch's depth off `layers` directly.
+#[derive(Debug, Clone)]
+struct TranspileState {
+    n_qubits: usize,
+    defer_trailing: bool,
+    tableau: Tableau,
+    clifford_queue: Vec<QasmGate>,
+    last_weight: Option<usize>,
+    current_weight: Option<i32>,
+    layers: LayerModel,
+    /// Flushes so far (forced ones included).
+    n_flushes: usize,
+    /// Whether to warn about a measurement before any T gate. Off for search branches.
+    warn: bool,
+}
+
+impl TranspileState {
+    fn new(n_qubits: usize, defer_trailing: bool) -> Self {
+        TranspileState {
+            n_qubits,
+            defer_trailing,
+            tableau: Tableau::new(n_qubits),
+            clifford_queue: Vec::new(),
+            last_weight: None,
+            current_weight: None,
+            layers: LayerModel::new(n_qubits),
+            n_flushes: 0,
+            warn: true,
+        }
+    }
 
     /// Emits the queue and resets the tableau to whatever stays pending.
     ///
@@ -737,102 +808,104 @@ fn transpile_segmented(
     /// avoiding S/SX gates that cost 3 logical cycles each and buy no width. The held-back gates
     /// stay queued and merge with the next segment's leading 1Q gates, where
     /// `optimize_single_qubit_sequence` can collapse the combined run.
-    fn flush_clifford_queue(
-        clifford_queue: &mut Vec<QasmGate>, ops: &mut Vec<TransItem>, tableau: &mut Tableau,
-        layers: &mut LayerModel, n_qubits: usize, defer_trailing: bool,
-    ) {
-        let (emitted, residual) = split_trailing_1q(clifford_queue, n_qubits);
+    fn flush_with(&mut self, defer_trailing: bool, ops: &mut Vec<TransItem>) {
+        let n_qubits = self.n_qubits;
+        let (emitted, residual) = split_trailing_1q(&self.clifford_queue, n_qubits);
         let mut to_emit = emitted;
         if !defer_trailing {
             to_emit.extend(residual.iter().cloned());
         }
         for c in to_trans_cliffords(&to_emit, n_qubits) {
             let (qubits, cost) = clifford_support(&c);
-            layers.place(&qubits, cost);
+            self.layers.place(&qubits, cost);
             ops.push(TransItem::Clifford(c));
         }
-        *clifford_queue = if defer_trailing { residual } else { Vec::new() };
-        *tableau = tableau_of(clifford_queue, n_qubits);
+        self.clifford_queue = if defer_trailing { residual } else { Vec::new() };
+        self.tableau = tableau_of(&self.clifford_queue, n_qubits);
+        self.n_flushes += 1;
     }
 
-    for (gate_idx, gate) in gates_with_measurements.iter().enumerate() {
+    /// A flush forced at a segment boundary, deferring as the state was configured to.
+    fn flush(&mut self, ops: &mut Vec<TransItem>) {
+        if !self.clifford_queue.is_empty() {
+            let defer = self.defer_trailing;
+            self.flush_with(defer, ops);
+        }
+    }
+
+    /// Whether nothing is queued: the state then depends on its past only through `layers`
+    /// and `last_weight`.
+    fn is_clean(&self) -> bool {
+        self.clifford_queue.is_empty()
+    }
+
+    /// Transpiles one gate under weight limit `w` (0: none), appending what it emits.
+    fn feed(&mut self, gate: &QasmGate, w: i32, ops: &mut Vec<TransItem>) {
+        let n_qubits = self.n_qubits;
         if matches!(gate, QasmGate::T { .. } | QasmGate::Tdg { .. } | QasmGate::Measure { .. }) {
-            let w = weight_at(gate_idx.min(gates.len()));
-            if current_weight != Some(w) {
-                current_weight = Some(w);
+            if self.current_weight != Some(w) {
+                self.current_weight = Some(w);
                 ops.push(TransItem::MaxWeight(w));
             }
         }
-        let effective_max_weight = effective(current_weight.unwrap_or(0));
+        let effective_max_weight = match self.current_weight.unwrap_or(0) {
+            w if w <= 0 => n_qubits + 1,
+            w => w as usize,
+        };
         match gate {
             QasmGate::Clifford1Q { gate: g, qubit } => {
-                clifford_queue.push(gate.clone());
-                tableau.prepend_1q_correct(*g, *qubit);
+                self.clifford_queue.push(gate.clone());
+                self.tableau.prepend_1q_correct(*g, *qubit);
             }
             QasmGate::Clifford2Q { gate: g, control, target } => {
-                clifford_queue.push(gate.clone());
-                tableau.prepend_2q(*g, *control, *target);
+                self.clifford_queue.push(gate.clone());
+                self.tableau.prepend_2q(*g, *control, *target);
             }
             QasmGate::T { qubit } | QasmGate::Tdg { qubit } => {
                 // Tdg uses a negative-sign Z Pauli (−Z rotation).
                 let negative = matches!(gate, QasmGate::Tdg { .. });
                 let pre_pauli = make_z_pauli(n_qubits, *qubit, negative);
-                let conjugated = tableau.conjugate(&pre_pauli);
+                let conjugated = self.tableau.conjugate(&pre_pauli);
                 let weight = conjugated.weight();
-                last_weight = Some(weight);
-                let flush = weight > effective_max_weight;
-                let emitted = if flush {
-                    flush_clifford_queue(
-                        &mut clifford_queue,
-                        &mut ops,
-                        &mut tableau,
-                        &mut layers,
-                        n_qubits,
-                        defer_trailing,
-                    );
-                    let conjugated = tableau.conjugate(&make_z_pauli(n_qubits, *qubit, negative));
+                self.last_weight = Some(weight);
+                let emitted = if weight > effective_max_weight {
+                    let defer = self.defer_trailing;
+                    self.flush_with(defer, ops);
+                    let conjugated =
+                        self.tableau.conjugate(&make_z_pauli(n_qubits, *qubit, negative));
                     TransPauli::from_pauli_string(&conjugated, "T")
                 } else {
                     TransPauli::from_pauli_string(&conjugated, "T")
                 };
-                layers.place(&pauli_support(&emitted), LAYER_COST_T);
+                self.layers.place(&pauli_support(&emitted), LAYER_COST_T);
                 ops.push(TransItem::Pauli(emitted));
             }
             QasmGate::Measure { qubit } => {
-                if last_weight.is_none() {
+                if self.last_weight.is_none() && self.warn {
                     eprintln!("Warning: measurement on qubit {} before any T gate", qubit);
                 }
                 let pre_pauli = make_z_pauli(n_qubits, *qubit, false);
-                let conjugated = tableau.conjugate(&pre_pauli);
+                let conjugated = self.tableau.conjugate(&pre_pauli);
                 // Static policy flushes only when the preceding T gate's conjugated weight
                 // exceeded max_weight; the measurement's own conjugated weight is not checked.
                 // The dynamic policy never flushes here: there is no final flush after the loop
                 // either, and that is sound because every qubit gets an appended measurement
                 // whose Pauli is conjugated through the tableau, so the queued Cliffords' effect
                 // is already captured in the measurement basis.
-                let should_flush = last_weight.map_or(false, |w| w > effective_max_weight);
+                let should_flush = self.last_weight.map_or(false, |w| w > effective_max_weight);
                 let emitted = if should_flush {
-                    flush_clifford_queue(
-                        &mut clifford_queue,
-                        &mut ops,
-                        &mut tableau,
-                        &mut layers,
-                        n_qubits,
-                        false,
-                    );
+                    self.flush_with(false, ops);
                     let fresh_pauli = make_z_pauli(n_qubits, *qubit, false);
                     TransPauli::from_pauli_string(&fresh_pauli, "M")
                 } else {
                     TransPauli::from_pauli_string(&conjugated, "M")
                 };
-                layers.place(&pauli_support(&emitted), LAYER_COST_M);
+                self.layers.place(&pauli_support(&emitted), LAYER_COST_M);
                 ops.push(TransItem::Pauli(emitted));
             }
             QasmGate::Barrier => {}
         }
     }
-
-    ops
 }
 
 fn make_z_pauli(n: usize, q: usize, negative: bool) -> PauliString {
@@ -1016,14 +1089,13 @@ impl SegmentWeightSelector for RandomSelector {
 fn transpile_with_segment_weights(
     n_qubits: usize, gates: &[QasmGate], segments: &[Range<usize>], weights: &[i32],
 ) -> Vec<TransItem> {
-    assert_eq!(segments.len(), weights.len());
-    let weight_at = |i: usize| {
-        // The first segment starting after gate i, less one; the appended measurements
-        // (i == gates.len()) fall in the last segment.
-        let k = segments.partition_point(|r| r.start <= i);
-        weights[k.saturating_sub(1)]
+    let plan = SegmentPlan {
+        windows: segments.to_vec(),
+        weights: weights.to_vec(),
+        flush_after: vec![false; segments.len()],
+        defer_trailing: true,
     };
-    transpile_segmented(n_qubits, gates, &weight_at, true)
+    transpile_plan(n_qubits, gates, &plan)
 }
 
 /// Splits the circuit into segments of `segment_ts` T gates, lets `selector` choose each
@@ -1061,7 +1133,385 @@ fn transpile_auto_segments(
         predicted_depth(&items, n_qubits),
         failure_aware_depth(&items, n_qubits, weights[0])
     );
-    (items, weights[0])
+    let header = first_weight(&items).unwrap_or(weights[0]);
+    (items, header)
+}
+
+/// The weight of the first [`TransItem::MaxWeight`] marker, for the file header.
+fn first_weight(items: &[TransItem]) -> Option<i32> {
+    items.iter().find_map(|i| if let TransItem::MaxWeight(w) = i { Some(*w) } else { None })
+}
+
+fn is_t(g: &QasmGate) -> bool {
+    matches!(g, QasmGate::T { .. } | QasmGate::Tdg { .. })
+}
+
+/// Weight and boundary choices for a circuit split into windows. Window k runs under
+/// `weights[k]`, and at its end the Clifford queue is either flushed or carried into the
+/// next window. Carrying across a boundary with the same weight on both sides is exactly
+/// as if the boundary were not there, so a run of carried windows is one segment of
+/// unlimited length, and segments are as unequal as the choices make them. Carrying into
+/// a different weight changes the limit without a forced flush. The last window never
+/// flushes: the appended measurements conjugate through whatever is still queued.
+#[derive(Debug, Clone, PartialEq)]
+struct SegmentPlan {
+    /// A partition of the gates, in order.
+    windows: Vec<Range<usize>>,
+    weights: Vec<i32>,
+    flush_after: Vec<bool>,
+    defer_trailing: bool,
+}
+
+impl SegmentPlan {
+    /// One weight everywhere and no forced flushes: the same as [`transpile_full`].
+    fn uniform(windows: Vec<Range<usize>>, w: i32, defer_trailing: bool) -> Self {
+        let n = windows.len();
+        SegmentPlan { windows, weights: vec![w; n], flush_after: vec![false; n], defer_trailing }
+    }
+
+    fn validate(&self, n_gates: usize) {
+        let n = self.windows.len();
+        assert!(n >= 1, "a plan needs at least one window");
+        assert_eq!(self.weights.len(), n);
+        assert_eq!(self.flush_after.len(), n);
+        assert!(!self.flush_after[n - 1], "the last window must not flush");
+        assert_eq!(self.windows[0].start, 0);
+        assert_eq!(self.windows[n - 1].end, n_gates);
+        for w in self.windows.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "windows must be contiguous");
+        }
+    }
+
+    /// Segments as (gate range, weight, how it ends): maximal runs of windows joined by
+    /// a carry at the same weight.
+    fn segments(&self) -> Vec<(Range<usize>, i32, &'static str)> {
+        let mut out: Vec<(Range<usize>, i32, &'static str)> = Vec::new();
+        let n = self.windows.len();
+        let mut start = 0;
+        for k in 0..n {
+            let end = if k + 1 == n {
+                Some("end")
+            } else if self.flush_after[k] {
+                Some("flush")
+            } else if self.weights[k + 1] != self.weights[k] {
+                Some("carry")
+            } else {
+                None
+            };
+            if let Some(how) = end {
+                out.push((self.windows[start].start..self.windows[k].end, self.weights[k], how));
+                start = k + 1;
+            }
+        }
+        out
+    }
+}
+
+/// Feeds window `r` of `gates` under weight `w`, followed by the appended measurements
+/// `tail` if it is the last window.
+fn feed_window(
+    state: &mut TranspileState, gates: &[QasmGate], r: &Range<usize>, w: i32, is_last: bool,
+    tail: &[QasmGate], ops: &mut Vec<TransItem>,
+) {
+    for g in &gates[r.clone()] {
+        state.feed(g, w, ops);
+    }
+    if is_last {
+        for g in tail {
+            state.feed(g, w, ops);
+        }
+    }
+}
+
+/// Transpiles under a [`SegmentPlan`].
+fn transpile_plan(n_qubits: usize, gates: &[QasmGate], plan: &SegmentPlan) -> Vec<TransItem> {
+    plan.validate(gates.len());
+    warn_if_no_t(gates);
+    let tail = appended_measurements(gates, n_qubits);
+    let mut state = TranspileState::new(n_qubits, plan.defer_trailing);
+    let mut ops = Vec::new();
+    let last = plan.windows.len() - 1;
+    for (k, r) in plan.windows.iter().enumerate() {
+        feed_window(&mut state, gates, r, plan.weights[k], k == last, &tail, &mut ops);
+        if plan.flush_after[k] {
+            state.flush(&mut ops);
+        }
+    }
+    ops
+}
+
+/// How the DP's windows are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
+enum WindowMode {
+    /// Every window holds `window_ts` T gates (the last may hold fewer).
+    Uniform,
+    /// Uniform boundaries moved to the nearest T gate at which a global weight-1 transpile
+    /// flushes on its own, within half a window, so windows are unequal and a forced flush
+    /// there costs a weight-1 segment nothing.
+    Adaptive,
+    /// The boundaries of both: a finer grid whose search space contains both of theirs.
+    Union,
+}
+
+/// Gate indices of the T gates at which a global weight-1 transpile flushes on its own.
+fn natural_flush_points(n_qubits: usize, gates: &[QasmGate], defer_trailing: bool) -> Vec<usize> {
+    let mut state = TranspileState::new(n_qubits, defer_trailing);
+    state.warn = false;
+    let mut scratch = Vec::new();
+    let mut points = Vec::new();
+    for (i, g) in gates.iter().enumerate() {
+        let before = state.n_flushes;
+        state.feed(g, 1, &mut scratch);
+        scratch.clear();
+        if state.n_flushes > before && is_t(g) {
+            points.push(i);
+        }
+    }
+    points
+}
+
+fn ranges_from_starts(mut starts: Vec<usize>, n_gates: usize) -> Vec<Range<usize>> {
+    starts.sort_unstable();
+    starts.dedup();
+    starts.retain(|&s| s < n_gates || s == 0);
+    let mut ends: Vec<usize> = starts[1..].to_vec();
+    ends.push(n_gates);
+    starts.into_iter().zip(ends).map(|(a, b)| a..b).collect()
+}
+
+/// Windows of about `window_ts` T gates, laid out as `mode` says.
+fn dp_windows(
+    n_qubits: usize, gates: &[QasmGate], window_ts: usize, mode: WindowMode, defer_trailing: bool,
+) -> Vec<Range<usize>> {
+    let uniform = segments_by_t_count(gates, window_ts);
+    if mode == WindowMode::Uniform {
+        return uniform;
+    }
+    let t_idx: Vec<usize> = (0..gates.len()).filter(|&i| is_t(&gates[i])).collect();
+    let t_rank = |i: usize| t_idx.partition_point(|&t| t < i);
+    let points = natural_flush_points(n_qubits, gates, defer_trailing);
+    let half = window_ts.div_ceil(2);
+    let mut adaptive = vec![0];
+    for r in &uniform[1..] {
+        let b = r.start;
+        let k = points.partition_point(|&p| p < b);
+        let nearest = [k.checked_sub(1), Some(k)]
+            .into_iter()
+            .flatten()
+            .filter_map(|k| points.get(k).copied())
+            .filter(|&p| p > 0)
+            .map(|p| (t_rank(p).abs_diff(t_rank(b)), p))
+            .filter(|&(d, _)| d <= half)
+            .min();
+        adaptive.push(nearest.map_or(b, |(_, p)| p));
+    }
+    let starts = match mode {
+        WindowMode::Adaptive => adaptive,
+        _ => adaptive.into_iter().chain(uniform.iter().map(|r| r.start)).collect(),
+    };
+    ranges_from_starts(starts, gates.len())
+}
+
+/// Settings for [`transpile_dp`].
+#[derive(Debug, Clone)]
+struct DpConfig {
+    window_ts: usize,
+    windows: WindowMode,
+    /// States kept per boundary, separately for clean (nothing queued) and carrying states.
+    beam: usize,
+    /// Final paths re-ranked with the failure model.
+    candidates: usize,
+    defer_trailing: bool,
+    /// Pick by failure-aware predicted depth rather than plain predicted depth.
+    failure_aware: bool,
+}
+
+/// One choice the DP made to reach a state: from state `parent` of the previous boundary,
+/// window run at `w`, then flushed or not.
+#[derive(Debug, Clone, Copy)]
+struct DpStep {
+    parent: usize,
+    w: i32,
+    flush: bool,
+}
+
+/// Rank of a state: the predicted depth so far, then total qubit busy time.
+fn dp_key(s: &TranspileState) -> (usize, usize) {
+    (s.layers.max_depth(), s.layers.depth.iter().sum())
+}
+
+/// `a` is at least as good as `b` from here on: the same Cliffords queued (so the same
+/// tableau and the same future output), the same last T weight (the measurement flush
+/// rule), and every qubit free no later.
+fn dp_dominates(a: &TranspileState, b: &TranspileState) -> bool {
+    a.last_weight == b.last_weight
+        && a.clifford_queue == b.clifford_queue
+        && a.layers.depth.iter().zip(&b.layers.depth).all(|(x, y)| x <= y)
+}
+
+/// Drops dominated states and keeps the best `beam` clean and `beam` carrying states.
+fn dp_prune(
+    mut cands: Vec<(TranspileState, DpStep)>, beam: usize,
+) -> Vec<(TranspileState, DpStep)> {
+    // Stable: on a tie the earlier candidate (a carry, then weight 1) is kept.
+    cands.sort_by_key(|(s, _)| dp_key(s));
+    let mut kept: Vec<(TranspileState, DpStep)> = Vec::new();
+    let (mut n_clean, mut n_dirty) = (0, 0);
+    for (s, step) in cands {
+        let n = if s.is_clean() { &mut n_clean } else { &mut n_dirty };
+        if *n >= beam || kept.iter().any(|(k, _)| dp_dominates(k, &s)) {
+            continue;
+        }
+        *n += 1;
+        kept.push((s, step));
+    }
+    kept
+}
+
+/// The best final paths of the DP over windows, best first, as plans with their predicted
+/// depth.
+///
+/// At each window boundary it keeps a set of transpiler states, each with the choices that
+/// led to it. Every state is extended by the next window at each candidate weight, and
+/// then either carries its Clifford queue across the boundary or flushes it there. The
+/// layering of what each branch has emitted is its cost: max f, then sum f.
+fn dp_search(
+    n_qubits: usize, gates: &[QasmGate], windows: &[Range<usize>], cfg: &DpConfig,
+) -> Vec<(SegmentPlan, usize)> {
+    let tail = appended_measurements(gates, n_qubits);
+    let mut root = TranspileState::new(n_qubits, cfg.defer_trailing);
+    root.warn = false;
+    let mut current: Vec<(TranspileState, DpStep)> =
+        vec![(root, DpStep { parent: usize::MAX, w: 0, flush: false })];
+    // steps[k][i]: how state i after window k was reached.
+    let mut steps: Vec<Vec<DpStep>> = Vec::with_capacity(windows.len());
+    let mut scratch = Vec::new();
+    let last = windows.len() - 1;
+    for (k, r) in windows.iter().enumerate() {
+        let is_last = k == last;
+        let mut cands = Vec::with_capacity(current.len() * 4);
+        for (pi, (p, _)) in current.iter().enumerate() {
+            for w in CANDIDATE_WEIGHTS {
+                let mut s = p.clone();
+                feed_window(&mut s, gates, r, w, is_last, &tail, &mut scratch);
+                scratch.clear();
+                if !is_last && !s.is_clean() {
+                    let mut f = s.clone();
+                    f.flush(&mut scratch);
+                    scratch.clear();
+                    cands.push((s, DpStep { parent: pi, w, flush: false }));
+                    cands.push((f, DpStep { parent: pi, w, flush: true }));
+                } else {
+                    cands.push((s, DpStep { parent: pi, w, flush: false }));
+                }
+            }
+        }
+        current = dp_prune(cands, cfg.beam);
+        steps.push(current.iter().map(|(_, st)| *st).collect());
+    }
+    // Final states are sorted best first by dp_prune; rebuild each one's plan.
+    current
+        .iter()
+        .enumerate()
+        .take(cfg.candidates.max(1))
+        .map(|(i, (s, _))| {
+            let mut weights = vec![0; windows.len()];
+            let mut flush_after = vec![false; windows.len()];
+            let mut idx = i;
+            for k in (0..windows.len()).rev() {
+                let st = steps[k][idx];
+                weights[k] = st.w;
+                flush_after[k] = st.flush;
+                idx = st.parent;
+            }
+            let plan = SegmentPlan {
+                windows: windows.to_vec(),
+                weights,
+                flush_after,
+                defer_trailing: cfg.defer_trailing,
+            };
+            (plan, s.layers.max_depth())
+        })
+        .collect()
+}
+
+/// Chooses per-segment weights with [`dp_search`] and transpiles with them. The global
+/// weights (every window at one weight, nothing forced) are always candidates too, so the
+/// result is never predicted deeper than the better of them. With `failure_aware`, the
+/// candidates are re-ranked by [`failure_aware_depth`]. Returns the items, the header
+/// weight and the chosen plan.
+fn transpile_dp(
+    n_qubits: usize, gates: &[QasmGate], cfg: &DpConfig,
+) -> (Vec<TransItem>, i32, SegmentPlan) {
+    let windows = dp_windows(n_qubits, gates, cfg.window_ts, cfg.windows, cfg.defer_trailing);
+    let n_ts = gates.iter().filter(|g| is_t(g)).count();
+    println!(
+        "DP over {} windows ({:?}, ~{} T gates each, {} T gates), beam {}, defer_trailing {}",
+        windows.len(),
+        cfg.windows,
+        cfg.window_ts,
+        n_ts,
+        cfg.beam,
+        cfg.defer_trailing
+    );
+    let found = dp_search(n_qubits, gates, &windows, cfg);
+    let mut cands: Vec<(String, SegmentPlan, Option<usize>)> = Vec::new();
+    for (i, (plan, depth)) in found.into_iter().enumerate() {
+        cands.push((format!("dp #{}", i + 1), plan, Some(depth)));
+    }
+    for w in CANDIDATE_WEIGHTS {
+        let plan = SegmentPlan::uniform(windows.clone(), w, cfg.defer_trailing);
+        cands.push((format!("global w={}", w), plan, None));
+    }
+    let mut best: Option<(f64, usize, usize)> = None; // (score, depth, index)
+    let mut items_of: Vec<Option<Vec<TransItem>>> = vec![None; cands.len()];
+    for (i, (name, plan, dp_depth)) in cands.iter().enumerate() {
+        let items = transpile_plan(n_qubits, gates, plan);
+        let depth = predicted_depth(&items, n_qubits);
+        if let Some(d) = dp_depth {
+            assert_eq!(depth, *d, "{}: replayed depth differs from the DP's", name);
+        }
+        let header = first_weight(&items).unwrap_or(0);
+        let fad = if cfg.failure_aware { Some(failure_aware_depth(&items, n_qubits, header)) } else { None };
+        let segs = plan.segments();
+        let n_flush = segs.iter().filter(|s| s.2 == "flush").count();
+        let n_w1: usize = segs
+            .iter()
+            .filter(|s| s.1 == 1)
+            .map(|s| gates[s.0.clone()].iter().filter(|g| is_t(g)).count())
+            .sum();
+        println!(
+            "  candidate {:<12} predicted depth {:>8}{}  {} segments, {} forced flushes, {:.0}% of T gates at weight 1",
+            name,
+            depth,
+            fad.map_or(String::new(), |f| format!(" ({:.1} with failures)", f)),
+            segs.len(),
+            n_flush,
+            if n_ts > 0 { 100.0 * n_w1 as f64 / n_ts as f64 } else { 0.0 }
+        );
+        let score = fad.unwrap_or(depth as f64);
+        if best.is_none_or(|(bs, bd, _)| (score, depth) < (bs, bd)) {
+            best = Some((score, depth, i));
+        }
+        items_of[i] = Some(items);
+    }
+    let (_, _, bi) = best.expect("at least one candidate");
+    let (name, plan, _) = cands.swap_remove(bi);
+    let items = items_of.swap_remove(bi).unwrap();
+    println!("Selected {}", name);
+    let segs = plan.segments();
+    for (k, (r, w, how)) in segs.iter().enumerate().take(40) {
+        let ts = gates[r.clone()].iter().filter(|g| is_t(g)).count();
+        println!(
+            "  segment {:<4} gates {:>8}..{:<8} {:>7} T gates  max_width {}  ends {}",
+            k, r.start, r.end, ts, w, how
+        );
+    }
+    if segs.len() > 40 {
+        println!("  ... {} more segments", segs.len() - 40);
+    }
+    let header = first_weight(&items).unwrap_or(0);
+    (items, header, plan)
 }
 
 /// Writes the products, after a `# max-weight N` header (0: no limit) that tells the
@@ -1169,7 +1619,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.auto {
         println!("Weight selection: auto (lowest failure-aware predicted depth, weight 1 or none)");
     } else if args.auto_segments {
-        println!("Weight selection: per segment of {} T gates (weight 1 or none)", args.segment_ts);
+        println!(
+            "Weight selection: per segment, {:?} selector, windows of ~{} T gates (weight 1 or none)",
+            args.selector, args.window_ts
+        );
     } else {
         println!("Weight selection: fixed (max weight {})", args.max_width);
     }
@@ -1177,9 +1630,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _tableau_timer = Timer::new("tableau");
     let (items, weight) = if args.auto {
         transpile_best(n_qubits, &gates)
-    } else if args.auto_segments {
+    } else if args.auto_segments && args.selector == SelectorKind::Random {
         let mut selector = RandomSelector::new(args.seed);
-        transpile_auto_segments(n_qubits, &gates, args.segment_ts as usize, &mut selector)
+        transpile_auto_segments(n_qubits, &gates, args.window_ts as usize, &mut selector)
+    } else if args.auto_segments {
+        let cfg = DpConfig {
+            window_ts: args.window_ts as usize,
+            windows: args.windows,
+            beam: args.beam as usize,
+            candidates: args.candidates as usize,
+            defer_trailing: args.defer_trailing,
+            failure_aware: args.objective == Objective::Failures,
+        };
+        let (items, header, _) = transpile_dp(n_qubits, &gates, &cfg);
+        (items, header)
     } else {
         (transpile_full(n_qubits, &gates, args.max_width, args.defer_trailing), args.max_width)
     };
@@ -1971,5 +2435,194 @@ mod tests {
         let weights: Vec<i32> = (0..segs.len()).map(|k| if k % 2 == 0 { 0 } else { 1 }).collect();
         let items = transpile_with_segment_weights(5, &gates, &segs, &weights);
         assert_eq!(failure_aware_depth(&items, 5, 0), failure_aware_depth(&items, 5, 1));
+    }
+
+    fn dp_cfg(beam: usize, defer_trailing: bool) -> DpConfig {
+        DpConfig {
+            window_ts: 1,
+            windows: WindowMode::Uniform,
+            beam,
+            candidates: 1,
+            defer_trailing,
+            failure_aware: false,
+        }
+    }
+
+    fn counts(items: &[TransItem]) -> (usize, usize) {
+        let n = |l: &str| {
+            items.iter().filter(|i| matches!(i, TransItem::Pauli(p) if p.label == l)).count()
+        };
+        (n("T"), n("M"))
+    }
+
+    #[test]
+    fn one_unlimited_segment_reproduces_a_fixed_weight() {
+        // One window over the whole circuit, or many windows carried at one weight (a single
+        // segment of unlimited length), is exactly the fixed-weight transpile, markers and all.
+        for seed in 0..6 {
+            let gates = random_circuit(5, 160, seed);
+            for defer in [false, true] {
+                for w in CANDIDATE_WEIGHTS {
+                    let reference = transpile_segmented(5, &gates, &|_| w, defer);
+                    let one = SegmentPlan::uniform(vec![0..gates.len()], w, defer);
+                    assert_eq!(
+                        transpile_plan(5, &gates, &one).iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                        reference.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                        "seed {} w {} defer {}", seed, w, defer
+                    );
+                    let many = SegmentPlan::uniform(segments_by_t_count(&gates, 3), w, defer);
+                    assert_eq!(
+                        without_markers(&transpile_plan(5, &gates, &many)),
+                        without_markers(&transpile_full(5, &gates, w, defer)),
+                        "seed {} w {} defer {}", seed, w, defer
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn carried_plans_match_per_gate_weights() {
+        // The plan path behind --selector random equals per-gate weights with no forced flush.
+        let gates = random_circuit(5, 200, 9);
+        let segs = segments_by_t_count(&gates, 4);
+        let weights: Vec<i32> = (0..segs.len()).map(|k| [1, 0, 0][k % 3]).collect();
+        let plan_items = transpile_with_segment_weights(5, &gates, &segs, &weights);
+        let weight_at = |i: usize| weights[segs.partition_point(|r| r.start <= i).saturating_sub(1)];
+        let direct = transpile_segmented(5, &gates, &weight_at, true);
+        assert_eq!(
+            plan_items.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+            direct.iter().map(|i| i.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn flushing_a_clean_state_does_nothing() {
+        let mut st = TranspileState::new(3, false);
+        let mut ops = Vec::new();
+        st.flush(&mut ops);
+        assert!(ops.is_empty());
+        assert_eq!(st.layers.max_depth(), 0);
+        assert_eq!(st.n_flushes, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "last window must not flush")]
+    fn the_last_window_may_not_flush() {
+        let gates = random_circuit(3, 30, 1);
+        let mut plan = SegmentPlan::uniform(vec![0..gates.len()], 1, false);
+        plan.flush_after[0] = true;
+        transpile_plan(3, &gates, &plan);
+    }
+
+    /// Every plan over `windows`: each window at each weight, each inner boundary carried
+    /// or flushed.
+    fn all_plans(windows: &[Range<usize>], defer: bool) -> Vec<SegmentPlan> {
+        let n = windows.len();
+        let mut plans = Vec::new();
+        for wbits in 0..(1u32 << n) {
+            for fbits in 0..(1u32 << (n - 1)) {
+                plans.push(SegmentPlan {
+                    windows: windows.to_vec(),
+                    weights: (0..n).map(|k| CANDIDATE_WEIGHTS[((wbits >> k) & 1) as usize]).collect(),
+                    flush_after: (0..n).map(|k| k + 1 < n && (fbits >> k) & 1 == 1).collect(),
+                    defer_trailing: defer,
+                });
+            }
+        }
+        plans
+    }
+
+    #[test]
+    fn dp_with_a_wide_beam_matches_brute_force() {
+        for seed in 0..8 {
+            let gates = random_circuit(5, 140, seed);
+            let n_ts = gates.iter().filter(|g| is_t(g)).count();
+            let windows = segments_by_t_count(&gates, n_ts.div_ceil(4));
+            assert!(windows.len() <= 4);
+            for defer in [false, true] {
+                let brute = all_plans(&windows, defer)
+                    .iter()
+                    .map(|p| predicted_depth(&transpile_plan(5, &gates, p), 5))
+                    .min()
+                    .unwrap();
+                let (plan, depth) =
+                    dp_search(5, &gates, &windows, &dp_cfg(1 << 12, defer)).remove(0);
+                assert_eq!(depth, brute, "seed {} defer {}", seed, defer);
+                assert_eq!(predicted_depth(&transpile_plan(5, &gates, &plan), 5), depth);
+            }
+        }
+    }
+
+    #[test]
+    fn dp_is_never_deeper_than_a_global_weight_and_keeps_every_product() {
+        for seed in 0..6 {
+            let gates = random_circuit(6, 300, seed);
+            for windows in [WindowMode::Uniform, WindowMode::Adaptive, WindowMode::Union] {
+                let cfg = DpConfig { window_ts: 5, windows, ..dp_cfg(4, false) };
+                let (items, _, plan) = transpile_dp(6, &gates, &cfg);
+                let depth = predicted_depth(&items, 6);
+                for w in CANDIDATE_WEIGHTS {
+                    let global = transpile_full(6, &gates, w, false);
+                    assert!(depth <= predicted_depth(&global, 6), "seed {} {:?} w {}", seed, windows, w);
+                    assert_eq!(counts(&items), counts(&global));
+                }
+                assert!(!plan.flush_after[plan.flush_after.len() - 1]);
+                let replay = transpile_plan(6, &gates, &plan);
+                assert_eq!(
+                    items.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                    replay.iter().map(|i| i.to_string()).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_windows_partition_the_gates_at_natural_flushes() {
+        for seed in 0..4 {
+            let gates = random_circuit(6, 400, seed);
+            let uniform = dp_windows(6, &gates, 6, WindowMode::Uniform, false);
+            let adaptive = dp_windows(6, &gates, 6, WindowMode::Adaptive, false);
+            let union = dp_windows(6, &gates, 6, WindowMode::Union, false);
+            let points = natural_flush_points(6, &gates, false);
+            for ws in [&uniform, &adaptive, &union] {
+                assert_eq!(ws[0].start, 0);
+                assert_eq!(ws.last().unwrap().end, gates.len());
+                assert!(ws.windows(2).all(|p| p[0].end == p[1].start && p[0].start < p[0].end));
+            }
+            // Every adaptive boundary is a natural flush point or a uniform boundary.
+            for r in &adaptive[1..] {
+                assert!(points.contains(&r.start) || uniform.iter().any(|u| u.start == r.start));
+            }
+            // The union holds both grids' boundaries.
+            for r in uniform.iter().chain(&adaptive) {
+                assert!(union.iter().any(|u| u.start == r.start));
+            }
+        }
+    }
+
+    #[test]
+    fn natural_flush_points_are_where_weight_one_flushes() {
+        // CX then T on the target: the T conjugates to weight 2, so weight 1 flushes there.
+        let gates = vec![
+            QasmGate::T { qubit: 0 },
+            QasmGate::Clifford2Q { gate: Gate2Q::CX, control: 0, target: 1 },
+            QasmGate::T { qubit: 1 },
+        ];
+        assert_eq!(natural_flush_points(2, &gates, false), vec![2]);
+    }
+
+    #[test]
+    fn plan_segments_join_carried_windows_of_one_weight() {
+        let plan = SegmentPlan {
+            windows: vec![0..2, 2..4, 4..6, 6..8],
+            weights: vec![0, 0, 1, 1],
+            flush_after: vec![false, false, true, false],
+            defer_trailing: false,
+        };
+        assert_eq!(
+            plan.segments(),
+            vec![(0..4, 0, "carry"), (4..6, 1, "flush"), (6..8, 1, "end")]
+        );
     }
 }
