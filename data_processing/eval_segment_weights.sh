@@ -10,7 +10,15 @@
 #        MS         DP failure-sample counts to sweep (default "0 1 4 8 16"; 0: no failures)
 #        BEAMS      DP beams to sweep (default "8 32")
 #        WINDOW_TS  T gates per DP window (default 200)
+#        MAGIC      DP magic-supply models to sweep (default "on off"): "on" plans T gates
+#                   waiting on cultivated magic states, as puremagic's defaults have it;
+#                   "off" plans without (config suffix -nomagic)
 #        JOBS       parallel puremagic runs (default 4)
+#        TIMEOUT    wall-clock limit per transpile or puremagic run (default none; e.g. 4h)
+#        MEM_KB     address-space limit per run, in KB (default none), so one oversized
+#                   schedule fails alone instead of exhausting the machine's memory
+#
+# A run that times out or fails leaves its lcycles and volume empty in the CSV.
 #
 # For each circuit and configuration it writes OUT_DIR/<stem>.<config>.trans, schedules it
 # once without T failures (-F) and once per seed with them, and appends one CSV row per
@@ -31,8 +39,12 @@ plan_seed=${PLAN_SEED:-29}
 ms=${MS:-"0 1 4 8 16"}
 beams=${BEAMS:-"8 32"}
 window_ts=${WINDOW_TS:-200}
+magic=${MAGIC:-"on off"}
 jobs=${JOBS:-4}
+limit=${TIMEOUT:+timeout $TIMEOUT}
+mem_kb=${MEM_KB:-unlimited}
 mkdir -p "$out"
+out=$(cd "$out" && pwd) # schedule() cds into it
 csv=$out/results.csv
 [[ -f $csv ]] ||
     echo "circuit,config,seed,planning_s,predicted_depth,predicted_with_failures,lcycles,volume" > "$csv"
@@ -47,9 +59,18 @@ declare -A configs=(
 )
 for m in $ms; do
     for k in $beams; do
-        dp="--auto_segments --window_ts $window_ts --fail_samples $m --beam $k --plan_seed $plan_seed"
-        configs[dp-M$m-K$k]="$dp"
-        configs[dp-M$m-K$k-defer]="$dp --defer_trailing"
+        for mg in $magic; do
+            dp="--auto_segments --window_ts $window_ts --fail_samples $m --beam $k --plan_seed $plan_seed"
+            name=dp-M$m-K$k
+            if [[ $mg == off ]]; then
+                dp+=" --magic_lambda 0"
+                name+=-nomagic
+            elif [[ $m == 0 ]]; then
+                continue # magic supply is modelled per failure sample: M0 has none
+            fi
+            configs[$name]="$dp"
+            configs[$name-defer]="$dp --defer_trailing"
+        done
     done
 done
 
@@ -57,15 +78,16 @@ schedule() { # trans seed -> "lcycles,volume"
     local trans=$1 seed=$2 dir log
     dir=$(dirname "$trans")
     log=$trans.$seed.log
-    if [[ $seed == noF ]]; then
-        (cd "$dir" && "$bin/puremagic" -c "$(basename "$trans")" -F > "$log" 2>&1)
-    else
-        (cd "$dir" && "$bin/puremagic" -c "$(basename "$trans")" -r "$seed" > "$log" 2>&1)
-    fi
+    [[ -s $trans ]] || return 0
+    local opt=(-r "$seed")
+    [[ $seed == noF ]] && opt=(-F)
+    # shellcheck disable=SC2086
+    (cd "$dir" && ulimit -v "$mem_kb" &&
+        $limit "$bin/puremagic" -c "$(basename "$trans")" "${opt[@]}" > "$log" 2>&1) || true
     sed -nE 's/^Scheduled [0-9]+ in ([0-9]+) logical cycles, volume ([0-9]+).*/\1,\2/p' "$log"
 }
 export -f schedule
-export bin
+export bin limit mem_kb
 
 for qasm in "$@"; do
     stem=$(basename "$qasm" .cliffordt.qasm)
@@ -73,10 +95,19 @@ for qasm in "$@"; do
         trans=$out/$stem.$config.trans
         start=$(date +%s.%N)
         # shellcheck disable=SC2086
-        "$bin/transpile" -i "$qasm" ${configs[$config]} -o "$trans" > "$trans.transpile.log"
+        if ! (ulimit -v "$mem_kb" && $limit "$bin/transpile" -i "$qasm" ${configs[$config]} \
+            -o "$trans") > "$trans.transpile.log" 2>&1; then
+            echo "transpile failed or timed out: $stem $config" >&2
+            rm -f "$trans"
+        fi
         planning=$(echo "$(date +%s.%N) - $start" | bc)
-        stats=$("$bin/circuit_stats" -c "$trans" --failure-seeds 3 2>&1 |
-            sed -nE 's/^Predicted depth: ([0-9]+) without failures, ([0-9.]+) with failures/\1,\2/p')
+        stats=,
+        if [[ -s $trans ]]; then
+            stats=$( (ulimit -v "$mem_kb" && $limit "$bin/circuit_stats" -c "$trans" \
+                --failure-seeds 3) 2>&1 |
+                sed -nE 's/^Predicted depth: ([0-9]+) without failures, ([0-9.]+) with failures/\1,\2/p')
+            stats=${stats:-,}
+        fi
         for seed in noF $seeds; do
             echo "$trans $seed $stem $config $planning,$stats"
         done

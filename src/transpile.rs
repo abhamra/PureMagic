@@ -14,8 +14,16 @@ use std::path::Path;
 #[allow(dead_code)]
 mod frame;
 #[allow(dead_code)]
+mod node;
+#[allow(dead_code)]
 mod pauliproduct;
 mod tableau;
+#[allow(dead_code)]
+mod topograph;
+#[allow(dead_code)]
+mod topograph_plotter;
+#[allow(dead_code)]
+mod treegraph;
 #[allow(dead_code)]
 #[macro_use]
 mod utils;
@@ -83,6 +91,26 @@ struct Args {
     /// Seed for drawing the failure samples.
     #[arg(long = "plan_seed", default_value_t = 29)]
     plan_seed: u64,
+
+    /// Magic-state rate the DP plans against, per magic patch per lcycle, as puremagic's
+    /// --magic-state-lambda: T gates in each failure sample also wait for a cultivated
+    /// state. 0 leaves magic supply out. Needs --fail_samples above 0.
+    #[arg(long = "magic_lambda", default_value_t = 0.0268536)]
+    magic_lambda: f64,
+
+    /// Minimum cultivation time in lcycles, as puremagic's --cultivation-floor.
+    #[arg(long = "cultivation_floor", default_value_t = 1.4706)]
+    cultivation_floor: f64,
+
+    /// Magic patches the DP plans with. Default: as many as puremagic's generated topology
+    /// (one ancilla row) has for this circuit's qubit count.
+    #[arg(long = "magic_qubits")]
+    magic_qubits: Option<usize>,
+
+    /// Count magic patches for puremagic's magic routing (its -u), not its default bus
+    /// routing. Only sets the default of --magic_qubits.
+    #[arg(long = "magic_routing")]
+    magic_routing: bool,
 
     /// Seed for --selector random.
     #[arg(long = "seed", default_value_t = 29)]
@@ -1335,6 +1363,25 @@ struct DpConfig {
     fail_samples: usize,
     /// Seed for drawing them.
     plan_seed: u64,
+    /// Magic-state supply each sample also waits on, if any.
+    magic: Option<MagicModel>,
+}
+
+/// Magic-state supply for the DP's failure samples: `n_patches` patches cultivating
+/// states as puremagic does, `floor` plus an exponential, with mean 1/`lambda` lcycles.
+#[derive(Debug, Clone, Copy)]
+struct MagicModel {
+    n_patches: usize,
+    lambda: f64,
+    floor: f64,
+}
+
+/// Magic patches in the topology puremagic generates for `n_qubits` data qubits, with
+/// magic routing (its -u) or bus routing (its default).
+fn default_magic_qubits(n_qubits: usize, magic_routing: bool) -> usize {
+    let mut topo = topograph::TopoGraph::new();
+    topo.set_topo(n_qubits, &String::new(), &String::new(), &0, magic_routing, 1, false);
+    topo.n_magic_qubits
 }
 
 /// Probability that a T gate fails, as in the scheduler.
@@ -1344,12 +1391,26 @@ const P_T_FAIL: f64 = 0.5;
 /// k-th T gate fails in sample m. The transpiler emits exactly one T product per T gate,
 /// in order, so the k-th T product of any plan is the k-th T gate. Sample m draws as
 /// [`frame::predicted_depth_with_failures`] does with seed `seed + m`.
+///
+/// With a [`MagicModel`], `cultivation[m]` holds sample m's cultivation times: one per
+/// patch for its first state, then the k-th T gate's patch cultivates for entry
+/// `n_patches + k`. Drawn from a separate stream, so adding magic supply leaves the
+/// failure outcomes as they were.
 struct FailureSamples {
     fail: Vec<Vec<bool>>,
+    cultivation: Vec<Vec<usize>>,
+    n_patches: usize,
 }
 
 impl FailureSamples {
+    #[cfg(test)]
     fn draw(n_samples: usize, n_ts: usize, seed: u64) -> Self {
+        Self::draw_with_magic(n_samples, n_ts, seed, None)
+    }
+
+    fn draw_with_magic(
+        n_samples: usize, n_ts: usize, seed: u64, magic: Option<MagicModel>,
+    ) -> Self {
         use rand::{Rng, SeedableRng};
         let fail = (0..n_samples as u64)
             .map(|m| {
@@ -1357,7 +1418,29 @@ impl FailureSamples {
                 (0..n_ts).map(|_| rng.gen_bool(P_T_FAIL)).collect()
             })
             .collect();
-        FailureSamples { fail }
+        let (cultivation, n_patches) = match magic {
+            None => (Vec::new(), 0),
+            Some(mm) => {
+                assert!(mm.n_patches > 0, "a magic model needs at least one patch");
+                assert!(mm.lambda > 0.0 && mm.floor >= 0.0 && mm.floor < 1.0 / mm.lambda);
+                let exp_mean = 1.0 / mm.lambda - mm.floor;
+                let c = (0..n_samples as u64)
+                    .map(|m| {
+                        let mut rng = rand::rngs::StdRng::seed_from_u64(
+                            seed.wrapping_add(m) ^ 0x6d61_6769_635f_7374,
+                        );
+                        (0..mm.n_patches + n_ts)
+                            .map(|_| {
+                                let u: f64 = rng.gen_range(f64::EPSILON..1.0);
+                                (mm.floor - exp_mean * u.ln()).round() as usize
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (c, mm.n_patches)
+            }
+        };
+        FailureSamples { fail, cultivation, n_patches }
     }
 
     fn len(&self) -> usize {
@@ -1379,9 +1462,19 @@ struct DpNode {
 }
 
 impl DpNode {
-    fn new(st: TranspileState, n_samples: usize) -> Self {
+    fn new(st: TranspileState, samples: &FailureSamples) -> Self {
         let n = st.n_qubits;
-        DpNode { st, sims: vec![frame::FailureSim::new(n); n_samples], n_t: 0, limit: 0 }
+        let sims = (0..samples.len())
+            .map(|m| {
+                let mut sim = frame::FailureSim::new(n);
+                if samples.n_patches > 0 {
+                    let first = &samples.cultivation[m][..samples.n_patches];
+                    sim.magic = Some(frame::MagicPool::new(first.iter().copied()));
+                }
+                sim
+            })
+            .collect();
+        DpNode { st, sims, n_t: 0, limit: 0 }
     }
 
     /// Runs newly emitted items through every sample's frame.
@@ -1396,7 +1489,14 @@ impl DpNode {
                     self.n_t - 1
                 });
                 for (m, sim) in self.sims.iter_mut().enumerate() {
-                    sim.step(kind, &ops, lim, t.is_some_and(|k| samples.fail[m][k]));
+                    let fails = t.is_some_and(|k| samples.fail[m][k]);
+                    let next = match t {
+                        Some(k) if samples.n_patches > 0 => {
+                            samples.cultivation[m][samples.n_patches + k]
+                        }
+                        _ => 0,
+                    };
+                    sim.step_with_magic(kind, &ops, lim, fails, next);
                 }
             }
         }
@@ -1479,7 +1579,7 @@ fn dp_search(
     let mut root = TranspileState::new(n_qubits, cfg.defer_trailing);
     root.warn = false;
     let mut current: Vec<(DpNode, DpStep)> = vec![(
-        DpNode::new(root, samples.len()),
+        DpNode::new(root, samples),
         DpStep { parent: usize::MAX, w: 0, flush: false },
     )];
     // steps[k][i]: how state i after window k was reached.
@@ -1544,7 +1644,7 @@ fn score_plan(
     let items = transpile_plan(n_qubits, gates, plan);
     let mut st = TranspileState::new(n_qubits, plan.defer_trailing);
     st.layers = layering(&items, n_qubits);
-    let mut node = DpNode::new(st, samples.len());
+    let mut node = DpNode::new(st, samples);
     node.absorb(&items, samples);
     (items, node)
 }
@@ -1559,7 +1659,17 @@ fn transpile_dp(
     let started = std::time::Instant::now();
     let windows = dp_windows(n_qubits, gates, cfg.window_ts, cfg.windows, cfg.defer_trailing);
     let n_ts = gates.iter().filter(|g| is_t(g)).count();
-    let samples = FailureSamples::draw(cfg.fail_samples, n_ts, cfg.plan_seed);
+    let samples =
+        FailureSamples::draw_with_magic(cfg.fail_samples, n_ts, cfg.plan_seed, cfg.magic);
+    if let Some(mm) = cfg.magic.filter(|_| cfg.fail_samples > 0) {
+        println!(
+            "Magic supply: {} patches, lambda {}, cultivation floor {} (mean {:.1} lcycles)",
+            mm.n_patches,
+            mm.lambda,
+            mm.floor,
+            1.0 / mm.lambda
+        );
+    }
     println!(
         "DP over {} windows ({:?}, ~{} T gates each, {} T gates), beam {}, defer_trailing {}, {} failure samples (seed {})",
         windows.len(),
@@ -1603,10 +1713,17 @@ fn transpile_dp(
                 node.sims.iter().map(f).sum::<usize>() as f64 / m
             };
             format!(
-                " ({:.1} with failures; {:.0} corrections emitted, {:.0} by CX)",
+                " ({:.1} with failures; {:.0} corrections emitted, {:.0} by CX{})",
                 key.0 as f64 / m,
                 mean(&|s| s.n_emitted),
-                mean(&|s| s.n_cx_emitted)
+                mean(&|s| s.n_cx_emitted),
+                if samples.n_patches > 0 {
+                    format!(", {:.0} lcycles waiting for magic", mean(&|s| {
+                        s.magic.as_ref().map_or(0, |p| p.wait)
+                    }))
+                } else {
+                    String::new()
+                }
             )
         };
         println!(
@@ -1771,6 +1888,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             defer_trailing: args.defer_trailing,
             fail_samples: args.fail_samples as usize,
             plan_seed: args.plan_seed,
+            magic: (args.magic_lambda > 0.0).then(|| MagicModel {
+                n_patches: args
+                    .magic_qubits
+                    .unwrap_or_else(|| default_magic_qubits(n_qubits, args.magic_routing)),
+                lambda: args.magic_lambda,
+                floor: args.cultivation_floor,
+            }),
         };
         let (items, header, _) = transpile_dp(n_qubits, &gates, &cfg);
         (items, header)
@@ -2576,6 +2700,7 @@ mod tests {
             defer_trailing,
             fail_samples: 0,
             plan_seed: 29,
+            magic: None,
         }
     }
 
@@ -2759,7 +2884,7 @@ mod tests {
     }
 
     fn no_samples() -> FailureSamples {
-        FailureSamples { fail: Vec::new() }
+        FailureSamples { fail: Vec::new(), cultivation: Vec::new(), n_patches: 0 }
     }
 
     #[test]
@@ -2774,7 +2899,7 @@ mod tests {
                 for beam in [1, 3, 8] {
                     let cfg = dp_cfg(beam, defer);
                     let plain = dp_search(5, &gates, &windows, &cfg, &no_samples());
-                    let never = FailureSamples { fail: vec![vec![false; n_ts]; 3] };
+                    let never = FailureSamples { fail: vec![vec![false; n_ts]; 3], cultivation: Vec::new(), n_patches: 0 };
                     let with = dp_search(5, &gates, &windows, &cfg, &never);
                     assert_eq!(plain[0].0, with[0].0, "seed {} defer {} beam {}", seed, defer, beam);
                     assert_eq!(3 * plain[0].1.0, with[0].1.0);

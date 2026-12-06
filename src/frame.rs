@@ -891,13 +891,44 @@ pub(crate) fn predicted_depth_with_failures<'a>(
     sim.max_depth()
 }
 
+/// Magic-state supply, as the scheduler cultivates it: each magic patch cultivates for a
+/// drawn number of lcycles, then holds one ready state until a T gate takes it, and starts
+/// again once the injection is done. Routing and where the patches are are left out.
+#[derive(Clone, Debug)]
+pub(crate) struct MagicPool {
+    /// When each patch next has a state ready, soonest first. Patches differ only in this,
+    /// so the pool keeps the times and not which patch has which.
+    ready: std::collections::BinaryHeap<std::cmp::Reverse<usize>>,
+    /// Lcycles T gates spent waiting for a state.
+    pub(crate) wait: usize,
+}
+
+impl MagicPool {
+    /// Patches whose first states take `initial` lcycles each to cultivate.
+    pub(crate) fn new(initial: impl IntoIterator<Item = usize>) -> Self {
+        MagicPool { ready: initial.into_iter().map(std::cmp::Reverse).collect(), wait: 0 }
+    }
+
+    /// Takes a state for a T gate whose qubits are free at `t0` and that holds them for
+    /// `cycles`: from the patch ready soonest, which then cultivates for `next` lcycles.
+    /// Returns when the T gate starts. Every patch ready by `t0` serves it equally well.
+    pub(crate) fn take(&mut self, t0: usize, cycles: usize, next: usize) -> usize {
+        let std::cmp::Reverse(r) = self.ready.pop().expect("a magic pool has at least one patch");
+        let start = t0.max(r);
+        self.wait += start - t0;
+        self.ready.push(std::cmp::Reverse(start + cycles + next));
+        start
+    }
+}
+
 /// [`predicted_depth_with_failures`] one operation at a time, with whether each T gate
 /// fails given by the caller, so a search can branch on cloned simulations that share
-/// their failure outcomes.
+/// their failure outcomes. With a [`MagicPool`], T gates also wait for magic states.
 #[derive(Clone)]
 pub(crate) struct FailureSim {
     pub(crate) frame: CorrectionFrame,
     pub(crate) depth: Vec<usize>,
+    pub(crate) magic: Option<MagicPool>,
     /// Corrections emitted as gates.
     pub(crate) n_emitted: usize,
     /// Of those, the ones a CX forced out.
@@ -911,6 +942,7 @@ impl FailureSim {
         FailureSim {
             frame: CorrectionFrame::new(n_qubits),
             depth: vec![0; n_qubits],
+            magic: None,
             n_emitted: 0,
             n_cx_emitted: 0,
             n_failures: 0,
@@ -922,7 +954,15 @@ impl FailureSim {
     }
 
     fn place(&mut self, ops: &[Operator], cycles: usize) {
-        let start = ops.iter().map(|o| self.depth[o.qubit as usize]).max().unwrap_or(0);
+        let start = self.free_at(ops);
+        self.place_at(ops, start, cycles);
+    }
+
+    fn free_at(&self, ops: &[Operator]) -> usize {
+        ops.iter().map(|o| self.depth[o.qubit as usize]).max().unwrap_or(0)
+    }
+
+    fn place_at(&mut self, ops: &[Operator], start: usize, cycles: usize) {
         for o in ops {
             self.depth[o.qubit as usize] = start + cycles;
         }
@@ -940,6 +980,15 @@ impl FailureSim {
     /// One operation under weight limit `max_weight` (0: none). `fails` is whether it is
     /// a T gate that fails; ignored for anything else.
     pub(crate) fn step(&mut self, kind: Kind, ops: &[Operator], max_weight: usize, fails: bool) {
+        self.step_with_magic(kind, ops, max_weight, fails, 0);
+    }
+
+    /// [`FailureSim::step`], where a T gate that takes a magic state leaves its patch
+    /// cultivating the next one for `next_cultivation` lcycles. Without a pool the same.
+    pub(crate) fn step_with_magic(
+        &mut self, kind: Kind, ops: &[Operator], max_weight: usize, fails: bool,
+        next_cultivation: usize,
+    ) {
         match kind {
             Kind::T | Kind::M => {
                 let orig = sorted(ops);
@@ -947,7 +996,12 @@ impl FailureSim {
                 loop {
                     match self.frame.pass_rotation(&orig, limit) {
                         Pass::Run(q) => {
-                            self.place(&q, cost(kind));
+                            let t0 = self.free_at(&q);
+                            let start = match (&mut self.magic, kind) {
+                                (Some(pool), Kind::T) => pool.take(t0, cost(kind), next_cultivation),
+                                _ => t0,
+                            };
+                            self.place_at(&q, start, cost(kind));
                             if kind == Kind::T && fails {
                                 self.frame.add_failure(&q);
                                 self.n_failures += 1;
@@ -1346,5 +1400,65 @@ mod tests {
             w = mm(&w, &rot(n, &c.ops, std::f64::consts::PI / 4.0 * c.power as f64));
         }
         w
+    }
+
+    #[test]
+    fn one_magic_patch_serialises_t_gates_on_disjoint_qubits() {
+        // First state ready at 2; each injection holds the patch 1 lcycle, then it
+        // cultivates for 5: the T gates start at 2, 8 and 14.
+        let mut sim = FailureSim::new(3);
+        sim.magic = Some(MagicPool::new([2]));
+        for q in ["Z__", "_Z_", "__Z"] {
+            sim.step_with_magic(Kind::T, &ops(q), 0, false, 5);
+        }
+        assert_eq!(sim.depth, vec![3, 9, 15]);
+        assert_eq!(sim.magic.as_ref().unwrap().wait, 2 + 8 + 14);
+    }
+
+    #[test]
+    fn a_t_gate_takes_the_patch_ready_soonest() {
+        let mut pool = MagicPool::new([9, 4, 7]);
+        assert_eq!(pool.take(0, 1, 10), 4);
+        assert_eq!(pool.take(0, 1, 10), 7);
+        assert_eq!(pool.take(8, 1, 10), 9);
+        // The first patch is back at 4 + 1 + 10.
+        assert_eq!(pool.take(0, 1, 10), 15);
+        assert_eq!(pool.wait, 4 + 7 + 1 + 15);
+    }
+
+    #[test]
+    fn an_ample_magic_supply_changes_no_depth() {
+        // Enough patches, all ready at once and refilled instantly: every T gate starts
+        // when its qubits are free, as without a pool, failures and corrections included.
+        let n = 5;
+        for seed in 0..200 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut plain = FailureSim::new(n);
+            let mut supplied = FailureSim::new(n);
+            supplied.magic = Some(MagicPool::new(vec![0; 64]));
+            let limit = rng.gen_range(0..3);
+            for _ in 0..40 {
+                let r: f64 = rng.gen_range(0.0..1.0);
+                let (kind, g): (Kind, Vec<Operator>) = if r < 0.15 {
+                    let c = rng.gen_range(0..n) as u16;
+                    let t = (c + 1 + rng.gen_range(0..n as u16 - 1)) % n as u16;
+                    (Kind::CX, sorted(&[Operator { qubit: c, basis: 'Z' }, Operator { qubit: t, basis: 'X' }]))
+                } else {
+                    let w = rng.gen_range(1..=n);
+                    let mut qs: Vec<u16> = (0..n as u16).collect();
+                    qs.sort_by_key(|_| rng.r#gen::<u32>());
+                    let g: Vec<Operator> = qs[..w]
+                        .iter()
+                        .map(|&q| Operator { qubit: q, basis: ['X', 'Y', 'Z'][rng.gen_range(0..3)] })
+                        .collect();
+                    (if r < 0.9 { Kind::T } else { Kind::M }, sorted(&g))
+                };
+                let fails = kind == Kind::T && rng.gen_bool(0.5);
+                plain.step(kind, &g, limit, fails);
+                supplied.step_with_magic(kind, &g, limit, fails, 0);
+            }
+            assert_eq!(plain.depth, supplied.depth, "seed {}", seed);
+            assert_eq!(supplied.magic.as_ref().unwrap().wait, 0, "seed {}", seed);
+        }
     }
 }
